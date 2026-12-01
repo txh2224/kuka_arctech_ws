@@ -21,11 +21,11 @@ Manual 模式下三个层面的状态是不同的字段，不要混淆：
 | Action 终态 | action 状态、`result.success`、`result.error_code` | `ABORTED`、`false`、`KA_PROGRAM_START_FAILED` |
 | 步骤状态 | `result_json.step_results[].state` | `SKIPPED`，同时 `evidence.adapter_state` 为 `WAITING_OPERATOR` |
 
-`result_json` 顶层另有 `export_dir`、`execution_completed: false`、`manual_handoff_required: true`（[program_executor.cpp:256-286](../src/kuka_arctech_adapter/src/program_executor.cpp#L256-L286)）。只读查询作业（全部为 WLD-024）在 Manual 模式下直接以 `KA_KRC_UNREACHABLE` 失败，不导出文件。
+`result_json` 顶层另有 `export_dir`、`execution_completed: false`、`manual_handoff_required: true`（[program_executor.cpp:340-366](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L340-L366)）。只读查询作业（全部为 WLD-024）在 Manual 模式下直接以 `KA_KRC_UNREACHABLE` 失败，不导出文件。
 
 ## 2. `step_results` 中的模拟字段
 
-Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src/kuka_arctech_adapter/utils/src/result_json.cpp#L55) 根据 IR 中的**目标值**生成，与控制器无关。接入真机时，这张表就是需要从真实数据重新构造的字段清单。
+Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src/kuka_arctech_adapter/src/utils/result_json.cpp#L199) 根据 IR 中的**目标值**生成，与控制器无关。接入真机时，这张表就是需要从真实数据重新构造的字段清单。
 
 | 指令 | 字段 | 当前实现 | 真实数据来源 |
 | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src
 
 ### 3.1 `IKrcTransport` 没有读取观测数据的接口
 
-[`krc_transport.h`](../src/kuka_arctech_adapter/include/krc_transport.h) 现有方法只有 `probe`、`deploy`、`select_program`、`start_program`、`stop_program`、`read_status`、`set_seam_permission`、`read_faults`。`read_status()` 返回的 `KrcStatus` 只有几个状态字符串，没有任何数值。
+[`krc_transport.h`](../src/kuka_arctech_adapter/include/runtime/krc_transport.h) 现有方法只有 `probe`、`deploy`、`select_program`、`start_program`、`stop_program`、`read_status`、`set_seam_permission`、`read_faults`。`read_status()` 返回的 `KrcStatus` 只有几个状态字符串，没有任何数值。
 
 接入真机前需要新增的能力（命名仅供参考）：
 
@@ -70,7 +70,7 @@ Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src
 
 ### 3.2 步骤完成是靠计时，不是靠控制器反馈
 
-[`ProgramExecutor::execute()`](../src/kuka_arctech_adapter/src/program_executor.cpp#L34) 在 `start_program()` 之后逐步遍历 IR。每一步按 `step_delay_ms_` 模拟执行时长（默认 50 ms，见 [program_executor.h:63](../src/kuka_arctech_adapter/include/program_executor.h#L63)），到达模拟完成时间并通过停止和超时检查后，调用 `make_mock_step_json` 标记成功（[program_executor.cpp:422](../src/kuka_arctech_adapter/src/program_executor.cpp#L422)）。
+[`ProgramExecutor::execute_online_program()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L370) 在 `start_program()` 之后逐步遍历 IR，并通过 [`wait_mock_step_completion()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L508) 按 `step_delay_ms_` 模拟每步执行时长（默认 50 ms，见 [program_executor.h:102](../src/kuka_arctech_adapter/include/runtime/program_executor.h#L102)）。到达模拟完成时间并通过停止和超时检查后，调用 `make_mock_step_json` 标记成功（[program_executor.cpp:499](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L499)）。
 
 真机上，KRC 会一次性运行整个 `.src`，Adapter 需要知道程序当前执行到哪一步。可选做法：
 
@@ -85,7 +85,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 当前成功执行路径仅支持 Mock 模拟结果，尚未建立真实观测数据到 Result 的生成路径。
 
-执行器已有模式保护：[program_executor.cpp:150](../src/kuka_arctech_adapter/src/program_executor.cpp#L150) 对 `MOCK`、`MANUAL` 以外的模式直接以 `KA_PROGRAM_START_FAILED` 失败，Manual 模式在导出后提前返回（见第 1 节）。因此 `make_mock_step_json` 的两处调用（[:201](../src/kuka_arctech_adapter/src/program_executor.cpp#L201) 只读查询路径，[:422](../src/kuka_arctech_adapter/src/program_executor.cpp#L422) 运动路径）实际只有 Mock 能走到，目前不存在 Verified 模式返回伪造数据的问题。[:423](../src/kuka_arctech_adapter/src/program_executor.cpp#L423) 中非 Mock 的 `"completed"` 分支目前走不到。
+执行器已有强类型模式保护：[program_executor.cpp:189](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L189) 对 `TransportMode::MOCK`、`TransportMode::MANUAL` 以外的模式直接以 `KA_PROGRAM_START_FAILED` 失败，Manual 模式在 `execute_manual_export()` 导出后提前返回（见第 1 节）。因此 `make_mock_step_json` 的两处调用（[:262](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L262) 只读查询路径，[:499](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L499) 运动路径）实际只有 Mock 能走到，目前不存在 Verified 模式返回伪造数据的问题。
 
 接入 Verified 模式时：
 
@@ -95,23 +95,23 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ### 3.4 运行状态由执行器写入，不是从控制器读取
 
-执行器通过 `set_runtime_state()` 主动设置 `RUNNING`/`WELDING`/`IDLE`（例如 [program_executor.cpp:426](../src/kuka_arctech_adapter/src/program_executor.cpp#L426)），`/adapter/kuka_arctech/status` 发布的就是这个值。接入真机后，`program_state` 和 `weld_state` 应以控制器回读为准，`set_runtime_state` 在 Verified 实现中应为空操作（接口注释已有此约定）。
+执行器通过 `set_runtime_state()` 主动设置 `RUNNING`/`WELDING`/`IDLE`（例如 [program_executor.cpp:502](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L502)），`/adapter/kuka_arctech/status` 发布的就是这个值。接入真机后，`program_state` 和 `weld_state` 应以控制器回读为准，`set_runtime_state` 在 Verified 实现中应为空操作（接口注释已有此约定）。
 
 ### 3.5 焊接安全相关逻辑不完整
 
 | 问题 | 位置 | 说明 |
 | --- | --- | --- |
 | 焊缝许可是模拟握手 | `MockKrcTransport::set_seam_permission` | Mock 直接授予；Manual 一律拒绝 |
-| 焊缝许可从不收回 | [program_executor.cpp:339](../src/kuka_arctech_adapter/src/program_executor.cpp#L339) 是唯一调用，参数固定为 `true` | 收弧、失败、取消后都没有调用 `set_seam_permission(seam_id, false)` |
+| 焊缝许可从不收回 | [program_executor.cpp:446](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L446) 是唯一调用，参数固定为 `true` | 收弧、失败、取消后都没有调用 `set_seam_permission(seam_id, false)` |
 | `lease_ms` 只做了校验，没有执行 | `job_validator.cpp` 只检查非零 | 没有租约计时，到期也不会自动收弧或停机 |
-| 故障只在每步开始前检查 | [program_executor.cpp:323](../src/kuka_arctech_adapter/src/program_executor.cpp#L323) | 步骤执行中发生的故障要等到下一步才会发现 |
+| 故障只在每步开始前检查 | [program_executor.cpp:429](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L429) | 步骤执行中发生的故障要等到下一步才会发现 |
 | 停机结果是模拟的 | `MockKrcTransport::stop_program` | 真机需回读程序状态，确认已停止后才返回成功 |
 
 #### 跨 Goal 的工艺状态（A/B 协议待确认）
 
 现状：工艺状态只在单个 Goal 内有效。
 
-- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（[job_validator.cpp:239-273](../src/kuka_arctech_adapter/src/job_validator.cpp#L239-L273)）。
+- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（[job_validator.cpp:243-277](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L243-L277)）。
 - 执行器在每个 Goal 结束时把状态置为 `IDLE`/`ARC_OFF`，不在 Goal 之间保留配方、电弧和焊缝许可。
 
 因此，如果 A 组把配方选择、起弧、路径跟随、收弧分别作为独立 Goal 下发，当前会被校验拒绝。
@@ -126,7 +126,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ### 3.6 执行约束与结果契约尚未参与判定
 
-`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:265-296](../src/kuka_arctech_adapter/src/semantic_mapper.cpp#L265-L296)），再写进调试记录。执行器和结果生成都不读取它们。
+`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:515-536](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L515-L536)），再写进调试记录。执行器和结果生成都不读取它们。
 
 | 字段 | 当前用途 | 尚未落实 |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ## 4. Mock 模式可注入的故障
 
-`MockTransportOptions`（[mock_krc_transport.h](../src/kuka_arctech_adapter/include/mock_krc_transport.h)）支持以下开关，目前只在单元测试中使用，launch 参数不能设置：
+`MockTransportOptions`（[mock_krc_transport.h](../src/kuka_arctech_adapter/include/runtime/mock_krc_transport.h)）支持以下开关，目前只在单元测试中使用，launch 参数不能设置：
 
 | 选项 | 效果 |
 | --- | --- |
@@ -164,12 +164,12 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 | 优先级 | 问题 | 位置 | 建议 |
 | --- | --- | --- | --- |
-| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp:184-186、225-226、241](../src/kuka_arctech_adapter/src/template_engine.cpp#L184-L241) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
-| 低（换行防注入已收敛） | 写入 KRL 注释与元信息占位符的字符串已通过 `utils::sanitize_krl_comment_field()` 替换 `\r` / `\n` 为空格，防止折行注入可执行代码；但尚未限制非 ASCII 或 `{`、`}` 字符 | `template_engine.cpp`、[krl_utils.cpp](../src/kuka_arctech_adapter/utils/src/krl_utils.cpp) | 若现场 KSS 对注释字符集或花括号敏感，可在 `JobValidator` 中进一步限制为可打印 ASCII 并禁止 `{`、`}` |
+| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp:148-150、189-190、205](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L148-L205) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
+| 低（换行防注入已收敛） | 写入 KRL 注释与元信息占位符的字符串已通过 `utils::sanitize_krl_comment_field()` 替换 `\r` / `\n` 为空格，防止折行注入可执行代码；但尚未限制非 ASCII 或 `{`、`}` 字符 | `template_engine.cpp`、[krl_utils.cpp](../src/kuka_arctech_adapter/src/utils/krl_utils.cpp) | 若现场 KSS 对注释字符集或花括号敏感，可在 `JobValidator` 中进一步限制为可打印 ASCII 并禁止 `{`、`}` |
 | 高（待确认） | 只含 ROB-011/015 的作业第一条运动是 SLIN，真机上可能触发 BCO 运行 | 模板中去掉了真机导出里的 `SPTP XHOME` | 先确认 KSS 的 BCO 要求、程序启动时的起始姿态和启动条件，再决定处理方式。**不能直接在程序首尾加 HOME**：A 组的指令序列未必要求回 HOME，自行增加运动会改变执行轨迹，并可能引入新的碰撞风险。可讨论的方向包括由 A 组在序列开头给出 ROB-010，或由 validator 拒绝不满足启动条件的作业 |
 | 高（待研究） | ROB-015 路径点之间没有圆滑过渡，每点都会精确暂停，实焊时可能影响焊缝连续性 | `render_step_krl(const FollowPathStep &)` 生成的 `SLIN` 没有 `C_SPL` | `C_SPL` 或 `SPLINE ... ENDSPLINE` 可以研究，但**不能直接套用**：圆滑过渡会让实际路径偏离路径点，而 A 组规定了 `max_path_deviation_m`（`sim_A/config/job_8steps_demo.json` 中 ROB-015 为 0.002 m，ROB-011 为 0.001 m）。需要同时权衡焊接连续性和路径精度，例如按偏差上限限制圆滑距离，并用真实轨迹采样（3.1）验证偏差。LDAT 里照抄的 `APO_DIST 500`（mm）在没有 `C_SPL` 时不生效，一旦启用圆滑必须按偏差上限重新设定 |
-| 实焊阻断（待示教器验证） | `straight_weld`（`1.1-draft`）已包含 `Arc_On` / `Arc_Off` 调用并由 `config/weld_recipes.json` 动态生成 `AS/AW/AC/WV_WDAT` 与 `ATBg_*ErrSetField` 声明，但尚未在真实 KRC 示教器上加载验证（保持 `verified_on_krc: false`，非 Mock 模式下强制拦截） | `templates/kss8_arctech38/straight_weld/`、`config/weld_recipes.json`、[weld_recipe_loader.cpp](../src/kuka_arctech_adapter/src/weld_recipe_loader.cpp) | 在真实 KRC 示教器上核对 ArcTech 3.8 数据结构、外部符号声明与 `JobModeId` / `ParamSetId` 映射，低速试运行确认无误后再将 `verified_on_krc` 置为 `true` |
-| 中 | 姿态和关节零位约定未与 A 组确认 | `ros_to_kuka_pose`、`resolve_krl_axis_values` | 确认工具作业方向（KUKA 为 +X，ROS 常用 +Z）以及轴角零位和正方向 |
+| 实焊阻断（待示教器验证） | `straight_weld`（`1.1-draft`）已包含 `Arc_On` / `Arc_Off` 调用并由 `config/weld_recipes.json` 动态生成 `AS/AW/AC/WV_WDAT` 与 `ATBg_*ErrSetField` 声明，但尚未在真实 KRC 示教器上加载验证（保持 `verified_on_krc: false`，非 Mock 模式下强制拦截） | `templates/kss8_arctech38/straight_weld/`、`config/weld_recipes.json`、[weld_recipe_loader.cpp](../src/kuka_arctech_adapter/src/compiler/weld_recipe_loader.cpp) | 在真实 KRC 示教器上核对 ArcTech 3.8 数据结构、外部符号声明与 `JobModeId` / `ParamSetId` 映射，低速试运行确认无误后再将 `verified_on_krc` 置为 `true` |
+| 中 | 姿态和关节零位约定未与 A 组确认 | `ros_to_kuka_pose`、`utils::resolve_krl_joint_axes_deg` | 确认工具作业方向（KUKA 为 +X，ROS 常用 +Z）以及轴角零位和正方向 |
 | 中 | `dry_run_motion` 标记为 `verified_on_krc: true`，但改写后的模板本身没在 KRC 上加载过 | `template_manifest.json` | 先导入一份生成程序到示教器，确认能加载、能空跑，再保留 true |
 | 低 | ROB-015 的 LDAT 加速度写死 100%，ROB-011 按输入计算 | `render_step_krl(const FollowPathStep &)`（`template_engine.cpp`） | 统一按输入或配置取值 |
 | 低 | 路径首点与当前目标重合时会生成零长度运动段 | 语义映射 | 丢弃与上一个目标重合的首个路径点 |

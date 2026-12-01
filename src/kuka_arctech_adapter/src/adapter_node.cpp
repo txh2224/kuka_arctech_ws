@@ -2,17 +2,20 @@
 // 单槽位互斥与 KA_STOP_FAILED 锁槽保护，以及从原始 Goal 到 KRC 执行的全流程调度。
 
 #include "adapter_node.h"
-#include "debug_recorder.h"
-#include "error_code.h"
-#include "krl_utils.h"
-#include "manual_krc_transport.h"
-#include "mock_krc_transport.h"
-#include "result_json.h"
-#include "terminal_color.h"
+#include "common/error_code.h"
+#include "common/status_constants.h"
+#include "runtime/manual_krc_transport.h"
+#include "runtime/mock_krc_transport.h"
+#include "utils/debug_recorder.h"
+#include "utils/krl_utils.h"
+#include "utils/package_path.h"
+#include "utils/result_json.h"
+#include "utils/terminal_color.h"
 
 #include <chrono>
 #include <functional>
 #include <stdexcept>
+#include <utility>
 
 #include <rclcpp_components/register_node_macro.hpp>
 
@@ -55,20 +58,55 @@ std::shared_ptr<IKrcTransport> create_transport_from_param(rclcpp::Node &node) {
         "未知的 transport_mode='" + raw_mode + "'，允许值：mock / manual（后续支持 verified）。");
 }
 
+JobValidator create_job_validator_from_param(rclcpp::Node &node) {
+    const std::string config_path =
+        node.declare_parameter<std::string>("validator_config_path", "");
+    if (!config_path.empty()) {
+        return JobValidator(config_path);
+    }
+    return JobValidator();
+}
+
+SemanticMapper create_semantic_mapper_from_param(rclcpp::Node &node) {
+    const std::string config_path =
+        node.declare_parameter<std::string>("mapper_config_path", "");
+    if (!config_path.empty()) {
+        return SemanticMapper(config_path);
+    }
+    return SemanticMapper();
+}
+
 // 创建模板引擎，若 templates_dir 为空则使用内置模板
 TemplateEngine create_template_engine_from_param(rclcpp::Node &node) {
     const std::string templates_dir = node.declare_parameter<std::string>("templates_dir", "");
+    const std::string recipes_config_path =
+        node.declare_parameter<std::string>("recipes_config_path", "");
     if (!templates_dir.empty()) {
-        return TemplateEngine(templates_dir);
+        return TemplateEngine(templates_dir, recipes_config_path);
+    }
+    if (!recipes_config_path.empty()) {
+        return TemplateEngine(
+            utils::resolve_package_share_path("templates").string(), recipes_config_path);
     }
     return TemplateEngine();
+}
+
+StaticChecker create_static_checker_from_param(rclcpp::Node &node) {
+    const std::string config_path = node.get_parameter("validator_config_path").as_string();
+    if (!config_path.empty()) {
+        return StaticChecker(config_path);
+    }
+    return StaticChecker();
 }
 
 }  // namespace
 
 AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
     : rclcpp::Node("adapter_node", options),
+      job_validator_(create_job_validator_from_param(*this)),
+      semantic_mapper_(create_semantic_mapper_from_param(*this)),
       template_engine_(create_template_engine_from_param(*this)),
+      static_checker_(create_static_checker_from_param(*this)),
       transport_(create_transport_from_param(*this)),
       program_executor_(transport_) {
     const auto debug_dir = declare_parameter<std::string>("debug_dir", "debug");
@@ -85,16 +123,16 @@ AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
     //这里创建动作Server，绑定回调函数
     execute_action_ = rclcpp_action::create_server<ExecuteBackendJob>(
         this,
-        "/adapter/kuka_arctech/execute_job",
+        "adapter/kuka_arctech/execute_job",
         std::bind(&AdapterNode::goal_callback, this, std::placeholders::_1, std::placeholders::_2),
         std::bind(&AdapterNode::cancel_callback, this, std::placeholders::_1),
         std::bind(&AdapterNode::accepted_callback, this, std::placeholders::_1)
     );
 
     //创建状态广播话题与停止服务
-    status_pub_ = create_publisher<BackendStatus>("/adapter/kuka_arctech/status", 10);
+    status_pub_ = create_publisher<BackendStatus>("adapter/kuka_arctech/status", 10);
     stop_service_ = create_service<StopBackendJob>(
-        "/adapter/kuka_arctech/stop_job",
+        "adapter/kuka_arctech/stop_job",
         std::bind(
             &AdapterNode::stop_job_callback,
             this,
@@ -105,7 +143,7 @@ AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
         std::bind(&AdapterNode::publish_status, this));
 
     const char *mode_color =
-        (transport_->mode_name() == "MANUAL") ? terminal_color::kMagenta : terminal_color::kGreen;
+        (transport_->mode() == TransportMode::MANUAL) ? terminal_color::kMagenta : terminal_color::kGreen;
     RCLCPP_INFO(
         get_logger(),
         "%sAdapterNode initialized (mode=%s).%s",
@@ -180,34 +218,6 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     const auto feedback_callback = make_feedback_callback(goal_handle);
 
     std::string error_message;
-    auto reject_job = [&](ErrorCode err) {
-        RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-        result.error_code = to_error_code_string(err);
-        result.message = error_message;
-        result.result_json = make_rejected_result_json(*goal, err, error_message);
-        return ExecutionOutcome::FAILED;
-    };
-
-    auto apply_execution_result = [&](const ExecutionResult &exec_res, const char *summary_label) {
-        result.success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
-        result.error_code = to_error_code_string(exec_res.error_code);
-        result.message = exec_res.message;
-        result.backend_job_id = exec_res.backend_job_id;
-        result.artifact_manifest_json = exec_res.artifact_manifest_json;
-        result.result_json = exec_res.result_json;
-
-        RCLCPP_INFO(
-            get_logger(),
-            "%s%s: %s (success=%s, error_code=%s) %s%s",
-            outcome_color(exec_res.outcome),
-            summary_label,
-            goal->job_id.c_str(),
-            result.success ? "true" : "false",
-            result.error_code.empty() ? "NONE" : result.error_code.c_str(),
-            result.message.c_str(),
-            terminal_color::kReset);
-        return exec_res.outcome;
-    };
 
     //检查当前任务是否合法
     publish_feedback(
@@ -220,20 +230,20 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
 
     //解析
     if (const auto err = job_validator_.validate(*goal, error_message); err != ErrorCode::OK) {
-        return reject_job(err);
+        return reject_job(*goal, err, error_message, result);
     }
 
     //这里先把任务解析为IR
     KukaArcTechJobIR job_ir;
     if (const auto err = semantic_mapper_.map(*goal, job_ir, error_message);
         err != ErrorCode::OK) {
-        return reject_job(err);
+        return reject_job(*goal, err, error_message, result);
     }
 
     //然后再检查IR是否合法
     if (const auto err = job_validator_.validate_ir(job_ir, error_message);
         err != ErrorCode::OK) {
-        return reject_job(err);
+        return reject_job(*goal, err, error_message, result);
     }
 
     if (is_read_only_query_job(job_ir)) {
@@ -244,7 +254,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
             job.stop_requested,
             feedback_callback,
             nullptr);
-        return apply_execution_result(exec_res, "只读查询任务结束");
+        return apply_execution_result(*goal, exec_res, "只读查询任务结束", result);
     }
 
     // 通过黄金模板生成 .src/.dat 并做静态校验和 manifest 生成
@@ -259,14 +269,15 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     ProgramPackage pkg;
     if (const auto err = template_engine_.render(job_ir, pkg, error_message);
         err != ErrorCode::OK) {
-        return reject_job(err);
+        return reject_job(*goal, err, error_message, result);
     }
 
-    const std::string mode = transport_ ? transport_->mode_name() : "MOCK";
+    const std::string mode =
+        transport_ ? transport_->mode_name() : to_transport_mode_string(TransportMode::MOCK);
     if (const auto err =
             static_checker_.check_and_build_manifest(job_ir, mode, pkg, error_message);
         err != ErrorCode::OK) {
-        return reject_job(err);
+        return reject_job(*goal, err, error_message, result);
     }
 
     //通过KRC Transport执行作业并收集逐步结果
@@ -275,7 +286,44 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
         job.stop_requested,
         feedback_callback,
         &pkg);
-    return apply_execution_result(exec_res, "任务结束");
+    return apply_execution_result(*goal, exec_res, "任务结束", result);
+}
+
+ExecutionOutcome AdapterNode::reject_job(
+    const ExecuteBackendJob::Goal &goal,
+    ErrorCode err,
+    const std::string &error_message,
+    ExecuteBackendJob::Result &result) {
+    RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
+    result.error_code = to_error_code_string(err);
+    result.message = error_message;
+    result.result_json = make_rejected_result_json(goal, err, error_message);
+    return ExecutionOutcome::FAILED;
+}
+
+ExecutionOutcome AdapterNode::apply_execution_result(
+    const ExecuteBackendJob::Goal &goal,
+    const ExecutionResult &exec_res,
+    const char *summary_label,
+    ExecuteBackendJob::Result &result) {
+    result.success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
+    result.error_code = to_error_code_string(exec_res.error_code);
+    result.message = exec_res.message;
+    result.backend_job_id = exec_res.backend_job_id;
+    result.artifact_manifest_json = exec_res.artifact_manifest_json;
+    result.result_json = exec_res.result_json;
+
+    RCLCPP_INFO(
+        get_logger(),
+        "%s%s: %s (success=%s, error_code=%s) %s%s",
+        outcome_color(exec_res.outcome),
+        summary_label,
+        goal.job_id.c_str(),
+        result.success ? "true" : "false",
+        result.error_code.empty() ? "NONE" : result.error_code.c_str(),
+        result.message.c_str(),
+        terminal_color::kReset);
+    return exec_res.outcome;
 }
 
 std::string AdapterNode::make_rejected_result_json(
@@ -283,21 +331,33 @@ std::string AdapterNode::make_rejected_result_json(
     ErrorCode code,
     const std::string &message) const 
 {
-    const std::string mode = transport_ ? transport_->mode_name() : "MOCK";
+    const std::string mode =
+        transport_ ? transport_->mode_name() : to_transport_mode_string(TransportMode::MOCK);
     return utils::make_rejected_result_json(goal, mode, code, message);
 }
 
 FeedbackCallback AdapterNode::make_feedback_callback(
     const std::shared_ptr<ExecuteGoalHandle> &goal_handle) {
     // 执行器只提供进度数据，这里绑定当前作业的 Action Goal。
-    return [this, goal_handle](
-        uint8_t stage,
-        uint32_t current_index,
-        float progress,
-        const std::string &instruction_id,
-        const std::string &message) {
-        publish_feedback(*goal_handle, stage, current_index, progress, instruction_id, message);
-    };
+    return std::bind(
+        &AdapterNode::on_executor_feedback,
+        this,
+        goal_handle,
+        std::placeholders::_1,
+        std::placeholders::_2,
+        std::placeholders::_3,
+        std::placeholders::_4,
+        std::placeholders::_5);
+}
+
+void AdapterNode::on_executor_feedback(
+    std::shared_ptr<ExecuteGoalHandle> goal_handle,
+    uint8_t stage,
+    uint32_t current_index,
+    float progress,
+    const std::string &instruction_id,
+    const std::string &message) {
+    publish_feedback(*goal_handle, stage, current_index, progress, instruction_id, message);
 }
 
 void AdapterNode::publish_feedback(
@@ -323,13 +383,13 @@ void AdapterNode::finish_action(
     ExecuteGoalHandle &goal_handle,
     const std::shared_ptr<ExecuteBackendJob::Result> &result,
     ExecutionOutcome outcome) {
-    const char *action_state = "ABORTED";
+    const char *action_state = action_state::kAborted;
     if (outcome == ExecutionOutcome::SUCCEEDED) {
         goal_handle.succeed(result);
-        action_state = "SUCCEEDED";
+        action_state = action_state::kSucceeded;
     } else if (outcome == ExecutionOutcome::CANCELED && goal_handle.is_canceling()) {
         goal_handle.canceled(result);
-        action_state = "CANCELED";
+        action_state = action_state::kCanceled;
     } else {
         goal_handle.abort(result);
     }
@@ -513,7 +573,7 @@ void AdapterNode::publish_status() {
     msg.stamp = now();
     msg.backend = "kuka_arctech";
     msg.controller_connected = krc_status.controller_connected;
-    msg.program_state = stopping_active ? "STOPPING" : krc_status.program_state;
+    msg.program_state = stopping_active ? program_state::kStopping : krc_status.program_state;
     msg.weld_state = krc_status.weld_state;
     msg.current_job_id = active_job_id;
     msg.current_program = krc_status.current_program;

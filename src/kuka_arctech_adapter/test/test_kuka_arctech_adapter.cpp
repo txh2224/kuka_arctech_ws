@@ -17,20 +17,20 @@
 #include <nlohmann/json.hpp>
 
 #include "adapter_node.h"
-#include "debug_recorder.h"
-#include "error_code.h"
-#include "job_ir.h"
-#include "job_validator.h"
-#include "krl_utils.h"
-#include "manual_krc_transport.h"
-#include "mock_krc_transport.h"
-#include "package_path.h"
-#include "program_executor.h"
-#include "semantic_mapper.h"
-#include "static_checker.h"
-#include "template_engine.h"
-#include "time_utils.h"
-#include "weld_recipe_loader.h"
+#include "common/error_code.h"
+#include "common/job_ir.h"
+#include "compiler/static_checker.h"
+#include "compiler/template_engine.h"
+#include "compiler/weld_recipe_loader.h"
+#include "frontend/job_validator.h"
+#include "frontend/semantic_mapper.h"
+#include "runtime/manual_krc_transport.h"
+#include "runtime/mock_krc_transport.h"
+#include "runtime/program_executor.h"
+#include "utils/debug_recorder.h"
+#include "utils/krl_utils.h"
+#include "utils/package_path.h"
+#include "utils/time_utils.h"
 
 namespace {
 
@@ -1045,6 +1045,25 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     EXPECT_NE(
         seam_doc.at("evidence").at("raw").get<std::string>().find("seam_permission_denied"),
         std::string::npos);
+
+    // 3. 未接入真实采集的 TransportMode::VERIFIED 拦截（禁止回退到模拟输出）
+    class StubVerifiedTransport : public MockKrcTransport {
+    public:
+        TransportMode mode() const override { return TransportMode::VERIFIED; }
+    };
+    EXPECT_EQ(fault_transport->mode(), TransportMode::MOCK);
+    auto verified_stub = std::make_shared<StubVerifiedTransport>();
+    EXPECT_EQ(verified_stub->mode(), TransportMode::VERIFIED);
+    EXPECT_EQ(verified_stub->mode_name(), "VERIFIED");
+
+    ProgramExecutor verified_exec(verified_stub, 10);
+    const auto verified_res = verified_exec.execute(fault_ir, stop_flag, nullptr, nullptr);
+    EXPECT_EQ(verified_res.outcome, ExecutionOutcome::FAILED);
+    EXPECT_EQ(verified_res.error_code, ErrorCode::KA_PROGRAM_START_FAILED);
+    const auto verified_doc = nlohmann::json::parse(verified_res.result_json);
+    ASSERT_EQ(verified_doc.at("step_results").size(), 2u);
+    EXPECT_EQ(verified_doc.at("step_results")[0].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(verified_doc.at("step_results")[1].at("state").get<std::string>(), "SKIPPED");
 }
 
 // AdapterNode 扁平化流水线端到端单测：覆盖非法拒绝、只读查询直通与运动作业执行
@@ -1137,4 +1156,158 @@ TEST(KukaArcTechAdapterTest, AdapterNodePipelineEndToEnd) {
     EXPECT_FALSE(manifest.at("dat_sha256").get<std::string>().empty());
     EXPECT_EQ(
         nlohmann::json::parse(motion_res.result->result_json).at("step_results").size(), 2u);
+}
+
+// 显式配置路径注入、validator.json 共享加载与 ROB-010 轴名早拦截单测
+TEST(KukaArcTechAdapterTest, ExplicitConfigPathsAndEarlyJointAxisValidation) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("kuka_cfg_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(tmp_dir);
+    struct TempDirCleanup {
+        fs::path dir;
+        ~TempDirCleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    const fs::path custom_mapper_path = tmp_dir / "custom_mapper.json";
+    {
+        std::ofstream ofs(custom_mapper_path, std::ios::trunc);
+        ofs << R"({
+            "program_name_prefix": "RB2_",
+            "default_seam_id": 12,
+            "tool_id_map": {"torch_custom": 7},
+            "frame_id_map": {"table_custom": 9},
+            "recipe_wdat_map": {"WELD_CUSTOM_99": "WDAT_CUSTOM_99"}
+        })";
+    }
+
+    const fs::path custom_validator_path = tmp_dir / "custom_validator.json";
+    {
+        std::ofstream ofs(custom_validator_path, std::ios::trunc);
+        ofs << R"({
+            "max_program_name_length": 12,
+            "max_joint_velocity_rad_s": 0.5,
+            "wdat_allowlist": ["WDAT_CUSTOM_99"]
+        })";
+    }
+
+    SemanticMapper custom_mapper(custom_mapper_path.string());
+    JobValidator custom_validator(custom_validator_path.string());
+    StaticChecker custom_checker(custom_validator_path.string());
+
+    std::string err_msg;
+    auto goal = make_goal("cfg01", true);
+    auto lin = make_linear_inst("inst_l_cfg", 1.0);
+    lin.object_json = R"({"tool_id":"torch_custom","frame_id":"table_custom"})";
+    goal.instructions.push_back(make_joint_inst(
+        "inst_j_cfg",
+        R"(["joint_6","j5","joint4","A3","J2","a1"])",
+        R"([0.1, 0.0, 0.0, 0.0, 0.0, -0.1])",
+        0.4,
+        2.0));
+    goal.instructions.push_back(lin);
+
+    KukaArcTechJobIR ir;
+    ASSERT_EQ(custom_mapper.map(goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(ir.program_name, "RB2_CFG01");
+    EXPECT_EQ(ir.tool_id, 7);
+    EXPECT_EQ(ir.base_id, 9);
+    EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
+
+    // 速度超过 custom_validator.json 的 0.5 rad/s -> KA_JOB_INVALID
+    std::get<MoveJointStep>(ir.steps[0].payload).max_velocity_rad_s = 0.8;
+    EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+    std::get<MoveJointStep>(ir.steps[0].payload).max_velocity_rad_s = 0.4;
+
+    // StaticChecker 共享读取 max_program_name_length=12 与 wdat_allowlist
+    ProgramPackage pkg;
+    pkg.program_name = "RB2_NAME_TOO_LONG";
+    pkg.template_id = "test@1.0";
+    pkg.template_verified_on_krc = true;
+    pkg.src_content = "DEF RB2_NAME_TOO_LONG()\r\nEND\r\n";
+    pkg.dat_content = "DEFDAT RB2_NAME_TOO_LONG\r\nENDDAT\r\n";
+    EXPECT_EQ(
+        custom_checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg),
+        ErrorCode::KA_STATIC_CHECK_FAILED);
+
+    // ROB-010 非法关节名（A7）与重复映射（A1 + joint_1）在 JobValidator 阶段提前拦截为 KA_JOB_INVALID
+    JobValidator default_validator(validator_config_path());
+    std::get<MoveJointStep>(ir.steps[0].payload).joint_names =
+        {"A1", "A2", "A3", "A4", "A5", "A7"};
+    EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+    std::get<MoveJointStep>(ir.steps[0].payload).joint_names =
+        {"A1", "joint_1", "A3", "A4", "A5", "A6"};
+    EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+}
+
+// AdapterNode 相对 ROS 名称与多机器人命名空间隔离单测
+TEST(KukaArcTechAdapterTest, AdapterNodeRelativeNamespaceSupport) {
+    struct RclcppSession {
+        bool initialized_here{false};
+        RclcppSession() {
+            if (!rclcpp::ok()) {
+                rclcpp::init(0, nullptr);
+                initialized_here = true;
+            }
+        }
+        ~RclcppSession() {
+            if (initialized_here && rclcpp::ok()) {
+                rclcpp::shutdown();
+            }
+        }
+    } session;
+
+    rclcpp::NodeOptions opts;
+    opts.arguments({"--ros-args", "-r", "__ns:=/robot1"});
+    opts.append_parameter_override("transport_mode", "mock");
+    opts.append_parameter_override("templates_dir", templates_root_path());
+    opts.append_parameter_override("validator_config_path", validator_config_path());
+    opts.append_parameter_override("debug_dir", "");
+
+    auto adapter = std::make_shared<AdapterNode>(opts);
+    auto client_node = std::make_shared<rclcpp::Node>("test_ns_adapter_client");
+    auto action_client = rclcpp_action::create_client<AdapterNode::ExecuteBackendJob>(
+        client_node, "/robot1/adapter/kuka_arctech/execute_job");
+    auto stop_client = client_node->create_client<AdapterNode::StopBackendJob>(
+        "/robot1/adapter/kuka_arctech/stop_job");
+
+    struct ExecutorRunner {
+        rclcpp::executors::MultiThreadedExecutor exec;
+        std::thread thread;
+        static void run(rclcpp::executors::MultiThreadedExecutor *executor) {
+            executor->spin();
+        }
+        void start() {
+            thread = std::thread(&ExecutorRunner::run, &exec);
+        }
+        ~ExecutorRunner() {
+            exec.cancel();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } runner;
+
+    runner.exec.add_node(adapter);
+    runner.exec.add_node(client_node);
+    runner.start();
+
+    ASSERT_TRUE(action_client->wait_for_action_server(std::chrono::seconds(5)));
+    ASSERT_TRUE(stop_client->wait_for_service(std::chrono::seconds(5)));
+
+    auto goal = make_goal("ns_robot1_job", true);
+    goal.instructions.push_back(make_joint_inst("inst_ns_1"));
+    auto gh_future = action_client->async_send_goal(goal);
+    ASSERT_EQ(gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto gh = gh_future.get();
+    ASSERT_NE(gh, nullptr);
+    auto res_future = action_client->async_get_result(gh);
+    ASSERT_EQ(res_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto wrapped = res_future.get();
+    EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::SUCCEEDED);
+    EXPECT_TRUE(wrapped.result->success);
 }

@@ -17,29 +17,33 @@ kuka_arctech_ws/
 │   │   └── srv/StopBackendJob.srv              #   紧急/主动停止服务
 │   │
 │   ├── kuka_arctech_adapter/                   # [核心层] B 组 KUKA ArcTech 适配器包
-│   │   ├── include/ & src/                     #   核心业务模块（按流水线职责解耦）
-│   │   │   ├── adapter_node.*                  #     ROS 2 组件入口：单作业互斥槽位、状态广播、停机锁槽恢复
-│   │   │   ├── job_validator.*                 #     双阶段校验器：Goal 外层校验 + IR 限位/时序/白名单校验
-│   │   │   ├── semantic_mapper.*               #     语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR
-│   │   │   ├── job_ir.h / error_code.h         #     内部中间表示 (IR) 与 11 个标准 KA_* 错误码定义
-│   │   │   ├── template_engine.*               #     模板引擎：白名单占位符渲染生成 KRL .src / .dat
-│   │   │   ├── weld_recipe_loader.*            #     焊接工艺配方加载器：解析 weld_recipes.json 并生成 *_WDAT 声明
-│   │   │   ├── static_checker.*                #     静态检查器：语法/成对指令/未验证模板安全门 + Manifest 生成
-│   │   │   ├── program_executor.*              #     作业执行编排器：只读分流、PLC 焊缝握手、超时/取消与结果汇总
-│   │   │   ├── krc_transport.h                 #     控制器传输抽象接口 (IKrcTransport)
-│   │   │   ├── mock_krc_transport.*            #     Mock 仿真后端（联调与故障注入单测）
-│   │   │   └── manual_krc_transport.*          #     Manual 人工兜底后端（原子落盘导出至 output/）
-│   │   │
-│   │   ├── utils/                              #   [支撑层] 无状态通用工具与旁路诊断库
-│   │   │   └── include/ & src/
-│   │   │       ├── krl_utils.*                 #     KRL 程序名/枚举校验、注释换行清洗、CRLF 与数值格式化
-│   │   │       ├── package_path.*              #     ROS 2 包 share 目录与本地路径回退解析
-│   │   │       ├── pose_conversion.*           #     ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
-│   │   │       ├── result_json.*               #     统一组装契约要求的 result_json / step_results / evidence
-│   │   │       ├── sha256.*                    #     生成 .src / .dat 的 SHA-256 指纹
-│   │   │       ├── time_utils.*                #     UTC ISO-8601 毫秒时间戳格式化
-│   │   │       ├── debug_recorder.*            #     异步后台写入 debug/*.jsonl 全链路通信审计日志
-│   │   │       └── terminal_color.h            #     终端日志 ANSI 状态配色常量
+│   │   ├── include/ & src/                     #   仅顶层保留节点入口，其余按 5 个子目录分层组织
+│   │   │   ├── adapter_node.*                  #     [顶层入口] ROS 2 组件节点：单作业互斥槽位、状态广播、停机锁槽恢复
+│   │   │   ├── common/                         #     [公共定义] 仅头文件：无上层依赖的数据契约与常量
+│   │   │   │   ├── error_code.h                #       11 个标准 KA_* 错误码枚举与转换
+│   │   │   │   ├── job_ir.h                    #       内部中间表示 (KukaArcTechJobIR) 与各步载荷结构
+│   │   │   │   └── status_constants.h          #       程序状态/电弧状态/步骤终态/Action 终态字符串常量
+│   │   │   ├── frontend/                       #     [前端解析] 输入校验与语义映射
+│   │   │   │   ├── job_validator.*             #       双阶段校验器：Goal 外层校验 + IR 限位/轴名/时序/白名单校验
+│   │   │   │   └── semantic_mapper.*           #       语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR
+│   │   │   ├── compiler/                       #     [编译检查] KRL 代码生成与离线安全门
+│   │   │   │   ├── template_engine.*           #       模板引擎：白名单占位符渲染生成 KRL .src / .dat
+│   │   │   │   ├── weld_recipe_loader.*        #       焊接工艺配方加载器：解析 weld_recipes.json 生成 *_WDAT 声明
+│   │   │   │   └── static_checker.*            #       静态检查器：语法/成对指令/未验证模板安全门 + Manifest 生成
+│   │   │   ├── runtime/                        #     [运行传输] 执行状态机与控制器通信抽象
+│   │   │   │   ├── program_executor.*          #       作业执行编排器：只读分流、PLC 焊缝握手、超时/取消与结果汇总
+│   │   │   │   ├── krc_transport.h             #       控制器传输抽象接口 (IKrcTransport) 与 TransportMode 枚举
+│   │   │   │   ├── mock_krc_transport.*        #       Mock 仿真后端（联调与故障注入单测）
+│   │   │   │   └── manual_krc_transport.*      #       Manual 人工兜底后端（原子落盘导出至 output/）
+│   │   │   └── utils/                          #     [通用工具] 无业务状态算法与旁路诊断库
+│   │   │       ├── krl_utils.*                 #       KRL 程序名/轴名/枚举校验、注释换行清洗、CRLF 与数值格式化
+│   │   │       ├── package_path.*              #       ROS 2 包 share 目录与本地路径回退解析
+│   │   │       ├── pose_conversion.*           #       ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
+│   │   │       ├── result_json.*               #       统一组装契约要求的 result_json / step_results / evidence
+│   │   │       ├── sha256.*                    #       生成 .src / .dat 的 SHA-256 指纹
+│   │   │       ├── time_utils.*                #       UTC ISO-8601 毫秒时间戳格式化
+│   │   │       ├── debug_recorder.*            #       异步后台写入 debug/*.jsonl 全链路通信审计日志
+│   │   │       └── terminal_color.h            #       终端日志 ANSI 状态配色常量
 │   │   │
 │   │   ├── config/                             #   运行期外部配置（热修改无需重编）
 │   │   │   ├── mapper.json                     #     程序名前缀、默认 seam_id、工具/基座/WDAT 映射表
@@ -155,14 +159,15 @@ flowchart TB
 
 | 层级 | 模块 | 输入 | 输出 | 关键依赖 / 外部配置 |
 | --- | --- | --- | --- | --- |
-| **接入控制层** | `AdapterNode` | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、500ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
-| **编译流水线** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) 限位、速度阈值、`seam_id` 上限与白名单 |
-| **编译流水线** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 读取 [`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
-| **编译流水线** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
-| **编译流水线** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) `wdat_allowlist`；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
-| **执行与传输层** | `ProgramExecutor` | `KukaArcTechJobIR` + 可选 `ProgramPackage` + `stop_requested` 原子标志 | `ExecutionResult`（终态、错误码、完整 N 条 `step_results`） | 独占调用 `IKrcTransport` 的部署/启停/焊缝握手接口；调用 `utils::result_json` 构造逐步证据 |
-| **执行与传输层** | `IKrcTransport` | 部署包、启停命令、`seam_id` 许可请求 | `TransportResult` / `SeamPermissionResult` | `MockKrcTransport`（仿真执行）与 `ManualKrcTransport`（`.tmp` + `rename` 原子导出至 `output/`） |
-| **支撑工具层** | `utils/*` | 位姿结构体、字节流、执行步骤、ROS 通信事件 | 欧拉角/四元数、SHA-256 字符串、JSON 文本、`debug/*.jsonl` | 纯算法或独立后台日志队列，不反向耦合上层业务状态机 |
+| **顶层节点入口** | `AdapterNode` (`adapter_node.*`) | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、500ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
+| **公共定义 (`common/`)** | `error_code` / `job_ir` / `status_constants` | — | 标准 `ErrorCode`、`KukaArcTechJobIR`、状态字符串常量 | 纯头文件契约定义，无上层业务依赖 |
+| **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) 限位、速度阈值、`seam_id` 上限与白名单，并在校验阶段提前检查 `ROB-010` 关节轴名映射 |
+| **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 读取 [`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
+| **编译检查 (`compiler/`)** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
+| **编译检查 (`compiler/`)** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 复用 `load_validator_config` 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) `wdat_allowlist`；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
+| **运行传输 (`runtime/`)** | `ProgramExecutor` | `KukaArcTechJobIR` + 可选 `ProgramPackage` + `stop_requested` 原子标志 | `ExecutionResult`（终态、错误码、完整 N 条 `step_results`） | 独占调用 `IKrcTransport` 的部署/启停/焊缝握手接口；调用 `utils::result_json` 构造逐步证据 |
+| **运行传输 (`runtime/`)** | `IKrcTransport` | 部署包、启停命令、`seam_id` 许可请求 | `DeployResult` / `CommandResult` / `SeamHandshakeResult` | `MockKrcTransport`（仿真执行）与 `ManualKrcTransport`（`.tmp` + `rename` 原子导出至 `output/`） |
+| **通用工具 (`utils/`)** | `utils/*` | 位姿结构体、字节流、执行步骤、ROS 通信事件 | 欧拉角/四元数、SHA-256 字符串、JSON 文本、`debug/*.jsonl` | 纯算法或独立后台日志队列，不反向耦合前端或执行状态机 |
 
 ### 3. 关键并发与安全机制
 
@@ -176,7 +181,9 @@ flowchart TB
 
 ### 1. ROS 2 接口清单
 
-| 类型 | 名称 | 接口定义 | 说明 |
+节点内部使用相对 ROS 名称（`adapter/kuka_arctech/...`）注册接口：默认根命名空间 `/` 下解析为 `/adapter/kuka_arctech/...`，多机器人场景可通过 `--ros-args -r __ns:=/robot1` 按台隔离为 `/robot1/adapter/kuka_arctech/...`。
+
+| 类型 | 名称（默认 `/` 命名空间） | 接口定义 | 说明 |
 | --- | --- | --- | --- |
 | Action | `/adapter/kuka_arctech/execute_job` | `atomic_adapter_interfaces/action/ExecuteBackendJob` | 提交单条或多步原子指令作业，回传实时 `Feedback`、`artifact_manifest_json` 与包含全量 N 条 `step_results[]` 的 `result_json` |
 | Topic | `/adapter/kuka_arctech/status` | `atomic_adapter_interfaces/msg/BackendStatus` | 500ms 周期发布控制器连接状态、当前运行模式、焊缝/电弧状态与故障码 |
@@ -231,11 +238,15 @@ ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
+| `namespace` | `""` | 节点命名空间（例如传入 `robot1` 时接口变为 `/robot1/adapter/kuka_arctech/...`） |
 | `node_name` | `kuka_arctech_adapter` | 节点名称 |
 | `log_level` | `info` | 日志级别（`debug` / `info` / `warn` / `error` / `fatal`） |
 | `transport_mode` | `mock` | 传输后端：`mock` 或 `manual`（`verified` 待现场控制器协议确认后接入） |
 | `manual_export_dir` | `output` | `manual` 模式下的程序包导出根目录 |
 | `templates_dir` | `""` | 自定义黄金模板目录覆盖路径（为空时默认使用安装目录下的 `share/templates`） |
+| `validator_config_path` | `""` | 自定义 `validator.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/validator.json`） |
+| `mapper_config_path` | `""` | 自定义 `mapper.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/mapper.json`） |
+| `recipes_config_path` | `""` | 自定义 `weld_recipes.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/weld_recipes.json`） |
 | `debug_dir` | `debug` | 全链路 JSONL 调试记录目录（传入空字符串 `""` 可关闭记录） |
 
 ### 2. 使用 `sim_A` 发送单步 / 多步预设作业

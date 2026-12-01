@@ -4,13 +4,13 @@
 // 这个头文件定义了 KUKA ArcTech 后端适配器的 ROS 2 组件节点（AdapterNode）及单槽位活动任务记录类，
 // 对外暴露作业执行 Action、停机 Service 和状态广播 Topic，并串联整个编译执行流水线。
 
-#include "error_code.h"
-#include "job_validator.h"
-#include "krc_transport.h"
-#include "program_executor.h"
-#include "semantic_mapper.h"
-#include "static_checker.h"
-#include "template_engine.h"
+#include "common/error_code.h"
+#include "compiler/static_checker.h"
+#include "compiler/template_engine.h"
+#include "frontend/job_validator.h"
+#include "frontend/semantic_mapper.h"
+#include "runtime/krc_transport.h"
+#include "runtime/program_executor.h"
 
 #include <atomic>
 #include <cstdint>
@@ -76,6 +76,18 @@ private:
         const std::shared_ptr<ExecuteGoalHandle> &goal_handle,
         ExecuteBackendJob::Result &result);
 
+    ExecutionOutcome reject_job(
+        const ExecuteBackendJob::Goal &goal,
+        ErrorCode err,
+        const std::string &error_message,
+        ExecuteBackendJob::Result &result);
+
+    ExecutionOutcome apply_execution_result(
+        const ExecuteBackendJob::Goal &goal,
+        const ExecutionResult &exec_res,
+        const char *summary_label,
+        ExecuteBackendJob::Result &result);
+
     // 创建被拒绝的结果JSON
     std::string make_rejected_result_json(
         const ExecuteBackendJob::Goal &goal,
@@ -84,6 +96,14 @@ private:
         
     FeedbackCallback make_feedback_callback(
         const std::shared_ptr<ExecuteGoalHandle> &goal_handle);
+
+    void on_executor_feedback(
+        std::shared_ptr<ExecuteGoalHandle> goal_handle,
+        uint8_t stage,
+        uint32_t current_index,
+        float progress,
+        const std::string &instruction_id,
+        const std::string &message);
 
     void publish_feedback(//发布任务执行的反馈信息
         ExecuteGoalHandle &goal_handle,
