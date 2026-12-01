@@ -11,7 +11,9 @@
 class TemplateEngine {
 public:
     TemplateEngine();
-    explicit TemplateEngine(const std::string &templates_root);
+    explicit TemplateEngine(
+        const std::string &templates_root,
+        const std::string &recipes_config_path = "");
 
     // 根据 IR 选择模板并用白名单占位符渲染出 .src / .dat 程序包
     ErrorCode render(
@@ -21,6 +23,7 @@ public:
 
 private:
     std::string templates_root_;
+    std::string recipes_config_path_;
 };
 
 #endif  // TEMPLATE_ENGINE_H

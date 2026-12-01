@@ -306,17 +306,190 @@ TEST(KukaArcTechAdapterTest, KA_T05_StaticCheckerOrderedArcCheckAndSha256) {
     pkg.template_verified_on_krc = true;
     pkg.dat_content = "DEFDAT AI_T05\r\nENDDAT\r\n";
 
-    // 先收弧后起弧 -> 即使数量相等也必须拦截
+    // 先收弧后起弧 -> 即使数量相等也必须拦截（含混合大小写 Arc_On / Arc_Off）
     pkg.src_content = "DEF AI_T05( )\r\nARCOFF\r\nARCON\r\nEND\r\n";
     EXPECT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::KA_STATIC_CHECK_FAILED);
 
-    // 仅注释里出现 ARCON（dry_run=true）不应误判，且能正常生成 SHA-256
+    pkg.src_content =
+        "DEF AI_T05( )\r\nArc_Off(1, AC_WDAT1)\r\n"
+        "Arc_On(1, AS_WDAT1, ATBg_StartErrSetField[1], AW_WDAT1, WV_WDAT1, ATBg_WeldErrSetField[1], #StdArcOn, \"\")\r\n"
+        "END\r\n";
+    EXPECT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::KA_STATIC_CHECK_FAILED);
+
+    // 兼容 DEFDAT 双空格头，且成对 Arc_On / Arc_Off（含 #StdArcOn 枚举参数）通过检查
+    pkg.dat_content = "DEFDAT  AI_T05\r\nENDDAT\r\n";
+    pkg.src_content =
+        "DEF AI_T05( )\r\n"
+        "Arc_On(1, AS_WDAT1, ATBg_StartErrSetField[1], AW_WDAT1, WV_WDAT1, ATBg_WeldErrSetField[1], #StdArcOn, \"\")\r\n"
+        "Arc_Off(1, AC_WDAT1)\r\n"
+        "END\r\n";
+    EXPECT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::OK) << err_msg;
+
+    // dry_run=true 时出现真实 Arc_On 必须拦截
     ir.dry_run = true;
-    pkg.src_content = "DEF AI_T05( )\r\n; comment ARCON\r\nEND\r\n";
+    EXPECT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::KA_STATIC_CHECK_FAILED);
+
+    // 仅注释里出现 ARCON / Arc_On（dry_run=true）不应误判，且能正常生成 SHA-256
+    pkg.src_content = "DEF AI_T05( )\r\n; comment ARCON Arc_On\r\nEND\r\n";
     ASSERT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::OK) << err_msg;
     const auto manifest = nlohmann::json::parse(pkg.manifest_json);
     EXPECT_EQ(manifest.at("src_sha256").get<std::string>(), StaticChecker::sha256_hex(pkg.src_content));
     EXPECT_EQ(manifest.at("dat_sha256").get<std::string>(), StaticChecker::sha256_hex(pkg.dat_content));
+}
+
+// 实焊模板（straight_weld）Arc_On/Arc_Off、AS/AW/AC/WV_WDAT 结构与 JSON 配方热加载测试
+TEST(KukaArcTechAdapterTest, StraightWeldTemplateAndDynamicRecipes) {
+    namespace fs = std::filesystem;
+    SemanticMapper mapper;
+    StaticChecker checker(validator_config_path());
+    std::string err_msg;
+
+    // 1. 单焊缝实焊渲染：验证 5 条模板规则（INI、无双机 I/O、E1..E6=0.0、SPTP/SLIN 无 S/T、verified_on_krc=false）
+    auto goal = make_goal("weld_single_seam", false);
+    goal.instructions.push_back(make_joint_inst("inst_j1"));
+    goal.instructions.push_back(make_recipe_inst("WELD_PROGRAM_01"));
+    goal.instructions.push_back(make_arc_start_inst());
+    goal.instructions.push_back(make_linear_inst("inst_weld_lin", 1.0));
+    goal.instructions.push_back(make_arc_stop_inst());
+
+    KukaArcTechJobIR ir;
+    ASSERT_EQ(mapper.map(goal, ir, err_msg), ErrorCode::OK) << err_msg;
+
+    TemplateEngine engine(templates_root_path());
+    ProgramPackage pkg;
+    ASSERT_EQ(engine.render(ir, pkg, err_msg), ErrorCode::OK) << err_msg;
+
+    EXPECT_FALSE(pkg.template_verified_on_krc);
+    EXPECT_NE(pkg.src_content.find(";FOLD INI;%{PE}"), std::string::npos);
+    EXPECT_NE(pkg.src_content.find("BAS (#INITMOV,0 )"), std::string::npos);
+    EXPECT_NE(
+        pkg.src_content.find(
+            "Arc_On(1, AS_WDAT1, ATBg_StartErrSetField[1], AW_WDAT1, WV_WDAT1, "
+            "ATBg_WeldErrSetField[1], #StdArcOn, \"\")"),
+        std::string::npos);
+    EXPECT_NE(pkg.src_content.find("Arc_Off(1, AC_WDAT1)"), std::string::npos);
+    EXPECT_EQ(pkg.src_content.find("WAIT FOR $IN"), std::string::npos);
+    EXPECT_EQ(pkg.src_content.find("$OUT["), std::string::npos);
+    EXPECT_NE(pkg.src_content.find("SPTP XJ1"), std::string::npos);
+    EXPECT_NE(pkg.src_content.find("SLIN XP2"), std::string::npos);
+
+    EXPECT_NE(pkg.dat_content.find(";FOLD EXTERNAL DECLARATIONS"), std::string::npos);
+    EXPECT_NE(pkg.dat_content.find("DECL E6AXIS XJ1={"), std::string::npos);
+    EXPECT_NE(pkg.dat_content.find("DECL E6POS XP2={"), std::string::npos);
+    EXPECT_NE(pkg.dat_content.find(",E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"), std::string::npos);
+    EXPECT_EQ(pkg.dat_content.find(",S "), std::string::npos);
+    EXPECT_EQ(pkg.dat_content.find(",T "), std::string::npos);
+    EXPECT_NE(
+        pkg.dat_content.find(
+            "DECL AS_WDAT AS_WDAT1={JobModeId 0, ParamSetId 1, Velocity 0.01, Channel1 150.0, Channel2 18.0}"),
+        std::string::npos);
+    EXPECT_NE(
+        pkg.dat_content.find(
+            "DECL AW_WDAT AW_WDAT1={JobModeId 0, ParamSetId 1, Velocity 0.01, Channel1 180.0, Channel2 22.0}"),
+        std::string::npos);
+    EXPECT_NE(
+        pkg.dat_content.find(
+            "DECL AC_WDAT AC_WDAT1={JobModeId 0, ParamSetId 1, CraterTime 0.5, Channel1 100.0, Channel2 15.0}"),
+        std::string::npos);
+    EXPECT_NE(
+        pkg.dat_content.find(
+            "DECL WV_WDAT WV_WDAT1={Pattern #Triangle, Length 3.0, Amplitude 2.0, Angle 0.0}"),
+        std::string::npos);
+    EXPECT_NE(pkg.dat_content.find("DECL ATBg_ErrSetField ATBg_StartErrSetField[1]"), std::string::npos);
+    EXPECT_NE(pkg.dat_content.find("DECL ATBg_ErrSetField ATBg_WeldErrSetField[1]"), std::string::npos);
+
+    EXPECT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(checker.check_and_build_manifest(ir, "MANUAL", pkg, err_msg), ErrorCode::KA_STATIC_CHECK_FAILED);
+
+    // 2. 双焊缝 + 动态热修改 weld_recipes.json（无需重建 TemplateEngine，同时测试 start/crater 覆盖）
+    const auto tmp_recipe_path =
+        fs::temp_directory_path() /
+        ("kuka_weld_recipes_test_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    struct TempFileCleanup {
+        fs::path path;
+        ~TempFileCleanup() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } cleanup{tmp_recipe_path};
+
+    {
+        std::ofstream ofs(tmp_recipe_path);
+        ofs << R"({
+  "recipes": {
+    "WDAT_DEMO_01": {
+      "as_wdat": {"JobModeId": 0, "ParamSetId": 1, "Velocity": 0.012, "Channel1": 155.0, "Channel2": 18.5},
+      "aw_wdat": {"JobModeId": 0, "ParamSetId": 1, "Velocity": 0.012, "Channel1": 185.0, "Channel2": 22.5},
+      "ac_wdat": {"JobModeId": 0, "ParamSetId": 1, "CraterTime": 0.6, "Channel1": 105.0, "Channel2": 15.5},
+      "wv_wdat": {"Pattern": "#Triangle", "Length": 3.5, "Amplitude": 2.2, "Angle": 0.0}
+    },
+    "WDAT_DEMO_02": {
+      "as_wdat": {"JobModeId": 0, "ParamSetId": 2, "Velocity": 0.009, "Channel1": 175.0, "Channel2": 19.5},
+      "aw_wdat": {"JobModeId": 0, "ParamSetId": 2, "Velocity": 0.009, "Channel1": 215.0, "Channel2": 24.5},
+      "ac_wdat": {"JobModeId": 0, "ParamSetId": 2, "CraterTime": 0.9, "Channel1": 125.0, "Channel2": 16.5},
+      "wv_wdat": {"Pattern": "#Sinus", "Length": 4.0, "Amplitude": 2.5, "Angle": 15.0}
+    }
+  },
+  "start_profile_overrides": {
+    "START_01": {"JobModeId": 0, "ParamSetId": 9, "Velocity": 0.015, "Channel1": 199.0, "Channel2": 21.0}
+  },
+  "crater_profile_overrides": {
+    "CRATER_01": {"JobModeId": 0, "ParamSetId": 8, "CraterTime": 0.75, "Channel1": 95.0, "Channel2": 14.5}
+  }
+})";
+    }
+
+    auto two_seam_goal = make_goal("weld_two_seams", false);
+    two_seam_goal.instructions.push_back(make_recipe_inst("WELD_PROGRAM_01"));
+    two_seam_goal.instructions.push_back(make_arc_start_inst());
+    two_seam_goal.instructions.push_back(make_linear_inst("inst_l1", 1.0));
+    two_seam_goal.instructions.push_back(make_arc_stop_inst());
+    auto recipe2 = make_recipe_inst("WELD_PROGRAM_02");
+    recipe2.instance_id = "inst_recipe_2";
+    two_seam_goal.instructions.push_back(recipe2);
+    auto arc_on2 = make_arc_start_inst();
+    arc_on2.instance_id = "inst_arc_on_2";
+    arc_on2.parameter_json = R"({"start_profile_id":"NO_OVERRIDE","lease_ms":5000})";
+    two_seam_goal.instructions.push_back(arc_on2);
+    two_seam_goal.instructions.push_back(make_linear_inst("inst_l2", 1.0));
+    auto arc_off2 = make_arc_stop_inst();
+    arc_off2.instance_id = "inst_arc_off_2";
+    arc_off2.parameter_json = R"({"crater_profile_id":"NO_OVERRIDE"})";
+    two_seam_goal.instructions.push_back(arc_off2);
+
+    KukaArcTechJobIR two_ir;
+    ASSERT_EQ(mapper.map(two_seam_goal, two_ir, err_msg), ErrorCode::OK) << err_msg;
+
+    TemplateEngine custom_engine(templates_root_path(), tmp_recipe_path.string());
+    ProgramPackage two_pkg;
+    ASSERT_EQ(custom_engine.render(two_ir, two_pkg, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_NE(two_pkg.src_content.find("Arc_On(1, AS_WDAT1, ATBg_StartErrSetField[1]"), std::string::npos);
+    EXPECT_NE(two_pkg.src_content.find("Arc_On(1, AS_WDAT2, ATBg_StartErrSetField[2]"), std::string::npos);
+    EXPECT_NE(two_pkg.src_content.find("Arc_Off(1, AC_WDAT2)"), std::string::npos);
+    // Seam 1 命中 START_01 / CRATER_01 覆盖，Seam 2 使用 WDAT_DEMO_02 默认参数组
+    EXPECT_NE(
+        two_pkg.dat_content.find(
+            "DECL AS_WDAT AS_WDAT1={JobModeId 0, ParamSetId 9, Velocity 0.015, Channel1 199.0, Channel2 21.0}"),
+        std::string::npos);
+    EXPECT_NE(
+        two_pkg.dat_content.find(
+            "DECL AC_WDAT AC_WDAT1={JobModeId 0, ParamSetId 8, CraterTime 0.75, Channel1 95.0, Channel2 14.5}"),
+        std::string::npos);
+    EXPECT_NE(
+        two_pkg.dat_content.find(
+            "DECL WV_WDAT WV_WDAT2={Pattern #Sinus, Length 4.0, Amplitude 2.5, Angle 15.0}"),
+        std::string::npos);
+    EXPECT_NE(two_pkg.dat_content.find("DECL ATBg_ErrSetField ATBg_StartErrSetField[2]"), std::string::npos);
+    EXPECT_NE(two_pkg.dat_content.find("DECL ATBg_ErrSetField ATBg_WeldErrSetField[2]"), std::string::npos);
+    EXPECT_EQ(checker.check_and_build_manifest(two_ir, "MOCK", two_pkg, err_msg), ErrorCode::OK) << err_msg;
+
+    // 3. 原地修改 JSON 配置文件，同一 custom_engine 立即生效；删除配方时报错 KA_TEMPLATE_RENDER_FAILED
+    {
+        std::ofstream ofs(tmp_recipe_path, std::ios::trunc);
+        ofs << R"({"recipes": {}})";
+    }
+    EXPECT_EQ(custom_engine.render(two_ir, two_pkg, err_msg), ErrorCode::KA_TEMPLATE_RENDER_FAILED);
 }
 
 // KA-T06: 焊缝许可被拒绝 -> KA_SEAM_PERMISSION_TIMEOUT

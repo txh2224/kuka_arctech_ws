@@ -45,6 +45,71 @@ std::string trim_line(const std::string &s) {
     return s.substr(b, e - b);
 }
 
+std::string to_upper_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return s;
+}
+
+std::string strip_krl_comment(const std::string &raw_line) {
+    const std::size_t semi = raw_line.find(';');
+    return trim_line(semi == std::string::npos ? raw_line : raw_line.substr(0, semi));
+}
+
+// 检查非注释代码行中是否存在匹配的 DEF / DEFDAT 头声明（兼容 1 个或多个空白符及 KRL 大小写不敏感）
+bool has_krl_header_decl(
+    const std::string &content,
+    const std::string &keyword_upper,
+    const std::string &program_name) {
+    const std::string target_prog = to_upper_ascii(program_name);
+    std::istringstream iss(content);
+    std::string raw_line;
+    while (std::getline(iss, raw_line)) {
+        const std::string code = to_upper_ascii(strip_krl_comment(raw_line));
+        if (code.rfind(keyword_upper, 0) != 0) {
+            continue;
+        }
+        std::size_t pos = keyword_upper.size();
+        if (pos >= code.size() || (code[pos] != ' ' && code[pos] != '\t')) {
+            continue;
+        }
+        while (pos < code.size() && (code[pos] == ' ' || code[pos] == '\t')) {
+            ++pos;
+        }
+        if (code.compare(pos, target_prog.size(), target_prog) != 0) {
+            continue;
+        }
+        const std::size_t after = pos + target_prog.size();
+        if (after == code.size() || code[after] == ' ' || code[after] == '\t' ||
+            code[after] == '(') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 在已转为大写的非注释 KRL 代码中按标识符边界查找关键字（避免将 #StdArcOn 误判为独立 ARCON）
+bool contains_krl_token(const std::string &upper_code, const std::string &token) {
+    std::size_t pos = 0;
+    while ((pos = upper_code.find(token, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || [&]() {
+            const unsigned char prev = static_cast<unsigned char>(upper_code[pos - 1]);
+            return !std::isalnum(prev) && prev != '_' && prev != '#';
+        }();
+        const std::size_t end = pos + token.size();
+        const bool right_ok = (end >= upper_code.size()) || [&]() {
+            const unsigned char next = static_cast<unsigned char>(upper_code[end]);
+            return !std::isalnum(next) && next != '_';
+        }();
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos += token.size();
+    }
+    return false;
+}
+
 }  // namespace
 
 StaticChecker::StaticChecker() {
@@ -101,11 +166,11 @@ ErrorCode StaticChecker::check_and_build_manifest(
         return ErrorCode::KA_STATIC_CHECK_FAILED;
     }
 
-    if (pkg.src_content.find("DEF " + pkg.program_name) == std::string::npos) {
+    if (!has_krl_header_decl(pkg.src_content, "DEF", pkg.program_name)) {
         error_message = "静态检查失败：.src 缺少匹配的 DEF " + pkg.program_name + " 定义。";
         return ErrorCode::KA_STATIC_CHECK_FAILED;
     }
-    if (pkg.dat_content.find("DEFDAT " + pkg.program_name) == std::string::npos) {
+    if (!has_krl_header_decl(pkg.dat_content, "DEFDAT", pkg.program_name)) {
         error_message = "静态检查失败：.dat 缺少匹配的 DEFDAT " + pkg.program_name + " 定义。";
         return ErrorCode::KA_STATIC_CHECK_FAILED;
     }
@@ -150,15 +215,14 @@ ErrorCode StaticChecker::check_and_build_manifest(
         std::istringstream iss(pkg.src_content);
         std::string raw_line;
         while (std::getline(iss, raw_line)) {
-            const std::size_t semi = raw_line.find(';');
-            std::string code = trim_line(semi == std::string::npos ? raw_line : raw_line.substr(0, semi));
+            const std::string code = to_upper_ascii(strip_krl_comment(raw_line));
             if (code.empty()) {
                 continue;
             }
             const bool is_on =
-                code.find("ARC_ON") != std::string::npos || code.find("ARCON") != std::string::npos;
+                contains_krl_token(code, "ARC_ON") || contains_krl_token(code, "ARCON");
             const bool is_off =
-                code.find("ARC_OFF") != std::string::npos || code.find("ARCOFF") != std::string::npos;
+                contains_krl_token(code, "ARC_OFF") || contains_krl_token(code, "ARCOFF");
             if (is_on) {
                 ++arc_on_count;
                 ++arc_depth;
@@ -182,16 +246,31 @@ ErrorCode StaticChecker::check_and_build_manifest(
         return ErrorCode::KA_STATIC_CHECK_FAILED;
     }
 
-    // 5. WDAT 白名单与模板 manifest 一致性检查
-    if (!pkg.wdat_ref.empty()) {
-        if (wdat_allowlist_.find(pkg.wdat_ref) == wdat_allowlist_.end()) {
-            error_message = "静态检查失败：WDAT '" + pkg.wdat_ref + "' 不在 validator.json 白名单中。";
-            return ErrorCode::KA_STATIC_CHECK_FAILED;
+    // 5. WDAT 白名单与模板 manifest 一致性检查（覆盖主 wdat_ref 及作业内所有配方步骤）
+    auto check_wdat_allowed = [&](const std::string &wdat) -> bool {
+        if (wdat.empty()) {
+            return true;
         }
-        if (std::find(pkg.declared_wdats.begin(), pkg.declared_wdats.end(), pkg.wdat_ref) ==
+        if (wdat_allowlist_.find(wdat) == wdat_allowlist_.end()) {
+            error_message = "静态检查失败：WDAT '" + wdat + "' 不在 validator.json 白名单中。";
+            return false;
+        }
+        if (std::find(pkg.declared_wdats.begin(), pkg.declared_wdats.end(), wdat) ==
             pkg.declared_wdats.end()) {
-            error_message = "静态检查失败：WDAT '" + pkg.wdat_ref + "' 未在模板 manifest 中声明。";
-            return ErrorCode::KA_STATIC_CHECK_FAILED;
+            error_message = "静态检查失败：WDAT '" + wdat + "' 未在模板 manifest 中声明。";
+            return false;
+        }
+        return true;
+    };
+
+    if (!check_wdat_allowed(pkg.wdat_ref)) {
+        return ErrorCode::KA_STATIC_CHECK_FAILED;
+    }
+    for (const auto &step : job_ir.steps) {
+        if (const auto *recipe = std::get_if<RecipeSelectStep>(&step.payload)) {
+            if (!check_wdat_allowed(recipe->weld_data_ref)) {
+                return ErrorCode::KA_STATIC_CHECK_FAILED;
+            }
         }
     }
 

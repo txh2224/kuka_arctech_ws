@@ -28,7 +28,7 @@ private:
     void load_config(const std::string &config_path);
 
     std::size_t max_program_name_length_{24};
-    std::unordered_set<std::string> wdat_allowlist_{"WDAT_DEMO_01"};
+    std::unordered_set<std::string> wdat_allowlist_{"WDAT_DEMO_01", "WDAT_DEMO_02"};
 };
 
 #endif  // STATIC_CHECKER_H

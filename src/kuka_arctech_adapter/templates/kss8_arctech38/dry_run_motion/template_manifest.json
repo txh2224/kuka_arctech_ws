@@ -6,7 +6,8 @@
   "verified_on_krc": true,
   "source_reference": "test1120 (smartHMI KSS 8.x real export)",
   "declared_wdats": [
-    "WDAT_DEMO_01"
+    "WDAT_DEMO_01",
+    "WDAT_DEMO_02"
   ],
   "allowed_placeholders": [
     "PROGRAM_NAME",

@@ -29,6 +29,29 @@ std::string default_templates_root() {
     }
 }
 
+std::string resolve_recipes_config_path(
+    const std::string &templates_root,
+    const std::string &explicit_path) {
+    namespace fs = std::filesystem;
+    if (!explicit_path.empty()) {
+        return explicit_path;
+    }
+    if (!templates_root.empty()) {
+        const fs::path sibling_cfg =
+            fs::path(templates_root).parent_path() / "config" / "weld_recipes.json";
+        if (fs::exists(sibling_cfg)) {
+            return sibling_cfg.string();
+        }
+    }
+    try {
+        const auto share_dir =
+            ament_index_cpp::get_package_share_directory("kuka_arctech_adapter");
+        return share_dir + "/config/weld_recipes.json";
+    } catch (const std::exception &) {
+        return "config/weld_recipes.json";
+    }
+}
+
 bool read_text_file(const std::filesystem::path &path, std::string &out) {
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) {
@@ -44,6 +67,229 @@ std::string fmt_num(double v, int precision = 3) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(precision) << v;
     return oss.str();
+}
+
+// 格式化 KRL 浮点数字面量：保留最多 4 位小数并去除多余尾零，至少保留 1 位小数（如 150.0、0.01）
+std::string fmt_krl_real(double v) {
+    if (std::abs(v) < 1e-12) {
+        v = 0.0;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4) << v;
+    std::string s = oss.str();
+    const std::size_t dot = s.find('.');
+    if (dot != std::string::npos) {
+        while (s.size() > dot + 2 && s.back() == '0') {
+            s.pop_back();
+        }
+    }
+    return s;
+}
+
+struct AsAwParams {
+    int64_t job_mode_id{0};
+    int64_t param_set_id{1};
+    double velocity{0.01};
+    double channel1{150.0};
+    double channel2{18.0};
+};
+
+struct AcParams {
+    int64_t job_mode_id{0};
+    int64_t param_set_id{1};
+    double crater_time{0.5};
+    double channel1{100.0};
+    double channel2{15.0};
+};
+
+struct WvParams {
+    std::string pattern{"#Triangle"};
+    double length{3.0};
+    double amplitude{2.0};
+    double angle{0.0};
+};
+
+struct WeldRecipeBundle {
+    AsAwParams as_wdat;
+    AsAwParams aw_wdat;
+    AcParams ac_wdat;
+    WvParams wv_wdat;
+};
+
+struct WeldRecipesConfig {
+    std::unordered_map<std::string, WeldRecipeBundle> recipes;
+    std::unordered_map<std::string, AsAwParams> start_overrides;
+    std::unordered_map<std::string, AcParams> crater_overrides;
+};
+
+bool parse_req_int(
+    const nlohmann::json &obj,
+    const char *key,
+    const std::string &ctx,
+    int64_t &out,
+    std::string &err) {
+    if (!obj.contains(key) || !obj.at(key).is_number_integer()) {
+        err = ctx + " 缺少整数参数 '" + key + "'。";
+        return false;
+    }
+    out = obj.at(key).get<int64_t>();
+    return true;
+}
+
+bool parse_req_real(
+    const nlohmann::json &obj,
+    const char *key,
+    const std::string &ctx,
+    double &out,
+    std::string &err) {
+    if (!obj.contains(key) || !obj.at(key).is_number()) {
+        err = ctx + " 缺少数值参数 '" + key + "'。";
+        return false;
+    }
+    out = obj.at(key).get<double>();
+    if (!std::isfinite(out)) {
+        err = ctx + " 参数 '" + key + "' 不能为 NaN 或 Inf。";
+        return false;
+    }
+    return true;
+}
+
+bool is_valid_krl_enum_literal(const std::string &s) {
+    if (s.size() < 2 || s.front() != '#') {
+        return false;
+    }
+    if (!std::isalpha(static_cast<unsigned char>(s[1]))) {
+        return false;
+    }
+    return std::all_of(s.begin() + 1, s.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '_';
+    });
+}
+
+bool parse_as_aw_params(
+    const nlohmann::json &obj,
+    const std::string &ctx,
+    AsAwParams &out,
+    std::string &err) {
+    if (!obj.is_object()) {
+        err = ctx + " 必须为 JSON 对象。";
+        return false;
+    }
+    return parse_req_int(obj, "JobModeId", ctx, out.job_mode_id, err) &&
+           parse_req_int(obj, "ParamSetId", ctx, out.param_set_id, err) &&
+           parse_req_real(obj, "Velocity", ctx, out.velocity, err) &&
+           parse_req_real(obj, "Channel1", ctx, out.channel1, err) &&
+           parse_req_real(obj, "Channel2", ctx, out.channel2, err);
+}
+
+bool parse_ac_params(
+    const nlohmann::json &obj,
+    const std::string &ctx,
+    AcParams &out,
+    std::string &err) {
+    if (!obj.is_object()) {
+        err = ctx + " 必须为 JSON 对象。";
+        return false;
+    }
+    return parse_req_int(obj, "JobModeId", ctx, out.job_mode_id, err) &&
+           parse_req_int(obj, "ParamSetId", ctx, out.param_set_id, err) &&
+           parse_req_real(obj, "CraterTime", ctx, out.crater_time, err) &&
+           parse_req_real(obj, "Channel1", ctx, out.channel1, err) &&
+           parse_req_real(obj, "Channel2", ctx, out.channel2, err);
+}
+
+bool parse_wv_params(
+    const nlohmann::json &obj,
+    const std::string &ctx,
+    WvParams &out,
+    std::string &err) {
+    if (!obj.is_object()) {
+        err = ctx + " 必须为 JSON 对象。";
+        return false;
+    }
+    if (!obj.contains("Pattern") || !obj.at("Pattern").is_string()) {
+        err = ctx + " 缺少字符串参数 'Pattern'。";
+        return false;
+    }
+    out.pattern = obj.at("Pattern").get<std::string>();
+    if (!is_valid_krl_enum_literal(out.pattern)) {
+        err = ctx + " 参数 'Pattern' 必须为合法 KRL 枚举字面量（如 #Triangle）。";
+        return false;
+    }
+    return parse_req_real(obj, "Length", ctx, out.length, err) &&
+           parse_req_real(obj, "Amplitude", ctx, out.amplitude, err) &&
+           parse_req_real(obj, "Angle", ctx, out.angle, err);
+}
+
+bool load_weld_recipes_config(
+    const std::filesystem::path &cfg_path,
+    WeldRecipesConfig &out,
+    std::string &error_message) {
+    std::string raw;
+    if (!read_text_file(cfg_path, raw)) {
+        error_message = "读取焊接工艺参数配置文件失败: " + cfg_path.string();
+        return false;
+    }
+    nlohmann::json doc;
+    try {
+        doc = nlohmann::json::parse(raw);
+    } catch (const std::exception &e) {
+        error_message = std::string("解析 weld_recipes.json 失败: ") + e.what();
+        return false;
+    }
+    if (!doc.is_object() || !doc.contains("recipes") || !doc.at("recipes").is_object()) {
+        error_message = "weld_recipes.json 缺少顶层 'recipes' 对象。";
+        return false;
+    }
+
+    out = WeldRecipesConfig{};
+    for (const auto &[name, entry] : doc.at("recipes").items()) {
+        if (!entry.is_object() || !entry.contains("as_wdat") || !entry.contains("aw_wdat") ||
+            !entry.contains("ac_wdat") || !entry.contains("wv_wdat")) {
+            error_message =
+                "weld_recipes.json 配方 '" + name +
+                "' 必须同时包含 as_wdat、aw_wdat、ac_wdat、wv_wdat 四个对象。";
+            return false;
+        }
+        WeldRecipeBundle bundle;
+        if (!parse_as_aw_params(entry.at("as_wdat"), "recipes." + name + ".as_wdat", bundle.as_wdat, error_message) ||
+            !parse_as_aw_params(entry.at("aw_wdat"), "recipes." + name + ".aw_wdat", bundle.aw_wdat, error_message) ||
+            !parse_ac_params(entry.at("ac_wdat"), "recipes." + name + ".ac_wdat", bundle.ac_wdat, error_message) ||
+            !parse_wv_params(entry.at("wv_wdat"), "recipes." + name + ".wv_wdat", bundle.wv_wdat, error_message)) {
+            return false;
+        }
+        out.recipes[name] = std::move(bundle);
+    }
+
+    if (doc.contains("start_profile_overrides")) {
+        if (!doc.at("start_profile_overrides").is_object()) {
+            error_message = "weld_recipes.json 的 'start_profile_overrides' 必须为对象。";
+            return false;
+        }
+        for (const auto &[name, entry] : doc.at("start_profile_overrides").items()) {
+            AsAwParams p;
+            if (!parse_as_aw_params(entry, "start_profile_overrides." + name, p, error_message)) {
+                return false;
+            }
+            out.start_overrides[name] = p;
+        }
+    }
+
+    if (doc.contains("crater_profile_overrides")) {
+        if (!doc.at("crater_profile_overrides").is_object()) {
+            error_message = "weld_recipes.json 的 'crater_profile_overrides' 必须为对象。";
+            return false;
+        }
+        for (const auto &[name, entry] : doc.at("crater_profile_overrides").items()) {
+            AcParams p;
+            if (!parse_ac_params(entry, "crater_profile_overrides." + name, p, error_message)) {
+                return false;
+            }
+            out.crater_overrides[name] = p;
+        }
+    }
+
+    return true;
 }
 
 std::string to_crlf(const std::string &text) {
@@ -62,9 +308,20 @@ std::string to_crlf(const std::string &text) {
     return out;
 }
 
-bool has_arc_start_step(const KukaArcTechJobIR &job_ir) {
+std::string sanitize_krl_comment_field(const std::string &s) {
+    std::string out = s;
+    for (char &ch : out) {
+        if (ch == '\r' || ch == '\n') {
+            ch = ' ';
+        }
+    }
+    return out;
+}
+
+bool has_arc_step(const KukaArcTechJobIR &job_ir) {
     for (const auto &step : job_ir.steps) {
-        if (std::holds_alternative<ArcStartStep>(step.payload)) {
+        if (std::holds_alternative<ArcStartStep>(step.payload) ||
+            std::holds_alternative<ArcStopStep>(step.payload)) {
             return true;
         }
     }
@@ -167,8 +424,11 @@ ErrorCode render_placeholders(
 
 TemplateEngine::TemplateEngine() : templates_root_(default_templates_root()) {}
 
-TemplateEngine::TemplateEngine(const std::string &templates_root)
-    : templates_root_(templates_root) {}
+TemplateEngine::TemplateEngine(
+    const std::string &templates_root,
+    const std::string &recipes_config_path)
+    : templates_root_(templates_root),
+      recipes_config_path_(recipes_config_path) {}
 
 ErrorCode TemplateEngine::render(
     const KukaArcTechJobIR &job_ir,
@@ -176,8 +436,8 @@ ErrorCode TemplateEngine::render(
     std::string &error_message) const {
     namespace fs = std::filesystem;
 
-    // 根据是否空跑/是否含引弧选择对应黄金模板目录
-    const bool is_real_weld = !job_ir.dry_run && has_arc_start_step(job_ir);
+    // 根据是否空跑/是否含引弧收弧步骤选择对应黄金模板目录
+    const bool is_real_weld = !job_ir.dry_run && has_arc_step(job_ir);
     const std::string rel_template_dir =
         is_real_weld ? "kss8_arctech38/straight_weld" : "kss8_arctech38/dry_run_motion";
     const fs::path tmpl_dir = fs::path(templates_root_) / rel_template_dir;
@@ -239,6 +499,24 @@ ErrorCode TemplateEngine::render(
     const int base_no = (job_ir.base_id >= 0) ? job_ir.base_id : 0;
     const std::string wdat_name = first_wdat_ref(job_ir);
 
+    WeldRecipesConfig recipes_cfg;
+    if (is_real_weld) {
+        const fs::path recipes_path =
+            resolve_recipes_config_path(templates_root_, recipes_config_path_);
+        if (!load_weld_recipes_config(recipes_path, recipes_cfg, error_message)) {
+            return ErrorCode::KA_TEMPLATE_RENDER_FAILED;
+        }
+    }
+
+    struct SeamWeldDecl {
+        int index{0};
+        std::string wdat_ref;
+        WeldRecipeBundle bundle;
+    };
+    std::vector<SeamWeldDecl> seam_decls;
+    std::string active_wdat_ref;
+    int open_seam_idx = 0;
+
     // 按真实 KSS 8.x (test1120) 风格生成各步运动指令与 .dat 声明
     std::ostringstream summary_oss;
     std::ostringstream src_body;
@@ -255,11 +533,11 @@ ErrorCode TemplateEngine::render(
         if (i > 0) {
             summary_oss << ", ";
         }
-        summary_oss << step.index << ":" << step.instruction_id;
+        summary_oss << step.index << ":" << sanitize_krl_comment_field(step.instruction_id);
 
         src_body << "; --- Step " << step.index
-                 << " (" << step.instruction_id
-                 << " / " << step.instance_id << ") ---\n";
+                 << " (" << sanitize_krl_comment_field(step.instruction_id)
+                 << " / " << sanitize_krl_comment_field(step.instance_id) << ") ---\n";
 
         std::visit(
             [&](const auto &payload) {
@@ -382,26 +660,84 @@ ErrorCode TemplateEngine::render(
                                  << "), $COLLMON_TOL_PRO[1] = USE_CM_PRO_VALUES(0)\n";
                     }
                 } else if constexpr (std::is_same_v<T, RecipeSelectStep>) {
-                    src_body << "; WLD-003 SelectWeldProgram program_id=" << payload.program_id
-                             << " -> WDAT=" << payload.weld_data_ref << "\n";
+                    active_wdat_ref = payload.weld_data_ref;
+                    src_body << "; WLD-003 SelectWeldProgram program_id="
+                             << sanitize_krl_comment_field(payload.program_id)
+                             << " -> WDAT=" << sanitize_krl_comment_field(payload.weld_data_ref)
+                             << "\n";
                 } else if constexpr (std::is_same_v<T, ArcStartStep>) {
                     if (is_real_weld) {
-                        src_body << "; [UNVERIFIED_ARCTECH_PLACEHOLDER] ARC_ON"
-                                 << " profile=" << payload.start_profile_id
-                                 << " wdat=" << wdat_name
+                        if (open_seam_idx != 0) {
+                            error_message =
+                                "模板渲染失败：前一次引弧尚未收弧（Arc_On 不能重复嵌套）。";
+                            render_step_failed = true;
+                            return;
+                        }
+                        if (active_wdat_ref.empty()) {
+                            error_message =
+                                "模板渲染失败：引弧步骤前缺少有效的焊接配方选择（WLD-003）。";
+                            render_step_failed = true;
+                            return;
+                        }
+                        const auto r_it = recipes_cfg.recipes.find(active_wdat_ref);
+                        if (r_it == recipes_cfg.recipes.end()) {
+                            error_message = "weld_recipes.json 中未找到配方 '" +
+                                            active_wdat_ref + "' 的焊接参数组。";
+                            render_step_failed = true;
+                            return;
+                        }
+                        WeldRecipeBundle bundle = r_it->second;
+                        if (!payload.start_profile_id.empty()) {
+                            const auto ov_it =
+                                recipes_cfg.start_overrides.find(payload.start_profile_id);
+                            if (ov_it != recipes_cfg.start_overrides.end()) {
+                                bundle.as_wdat = ov_it->second;
+                            }
+                        }
+                        const int cur_seam = static_cast<int>(seam_decls.size()) + 1;
+                        seam_decls.push_back(
+                            SeamWeldDecl{cur_seam, active_wdat_ref, std::move(bundle)});
+                        open_seam_idx = cur_seam;
+
+                        src_body << "; WLD-015 StartArc profile="
+                                 << sanitize_krl_comment_field(payload.start_profile_id)
+                                 << " wdat=" << sanitize_krl_comment_field(active_wdat_ref)
                                  << " seam_id=" << job_ir.seam_id
                                  << " lease_ms=" << payload.lease_ms << "\n";
+                        src_body << "Arc_On(1, AS_WDAT" << cur_seam
+                                 << ", ATBg_StartErrSetField[" << cur_seam
+                                 << "], AW_WDAT" << cur_seam
+                                 << ", WV_WDAT" << cur_seam
+                                 << ", ATBg_WeldErrSetField[" << cur_seam
+                                 << "], #StdArcOn, \"\")\n";
                     } else {
                         src_body << "; DRY_RUN: arc ignition suppressed (WLD-015 profile="
-                                 << payload.start_profile_id << ")\n";
+                                 << sanitize_krl_comment_field(payload.start_profile_id) << ")\n";
                     }
                 } else if constexpr (std::is_same_v<T, ArcStopStep>) {
                     if (is_real_weld) {
-                        src_body << "; [UNVERIFIED_ARCTECH_PLACEHOLDER] ARC_OFF"
-                                 << " crater_profile=" << payload.crater_profile_id << "\n";
+                        if (open_seam_idx <= 0 ||
+                            static_cast<std::size_t>(open_seam_idx) > seam_decls.size()) {
+                            error_message =
+                                "模板渲染失败：收弧步骤（Arc_Off）缺少前置配对的引弧步骤。";
+                            render_step_failed = true;
+                            return;
+                        }
+                        auto &seam_decl = seam_decls[static_cast<std::size_t>(open_seam_idx - 1)];
+                        if (!payload.crater_profile_id.empty()) {
+                            const auto ov_it =
+                                recipes_cfg.crater_overrides.find(payload.crater_profile_id);
+                            if (ov_it != recipes_cfg.crater_overrides.end()) {
+                                seam_decl.bundle.ac_wdat = ov_it->second;
+                            }
+                        }
+                        src_body << "; WLD-016 StopArc crater_profile="
+                                 << sanitize_krl_comment_field(payload.crater_profile_id) << "\n";
+                        src_body << "Arc_Off(1, AC_WDAT" << open_seam_idx << ")\n";
+                        open_seam_idx = 0;
                     } else {
                         src_body << "; DRY_RUN: arc stop suppressed (WLD-016 crater="
-                                 << payload.crater_profile_id << ")\n";
+                                 << sanitize_krl_comment_field(payload.crater_profile_id) << ")\n";
                     }
                 } else if constexpr (std::is_same_v<T, MeasureProcessStep>) {
                     src_body << "; WLD-024 GetWeldMeasurements channels=";
@@ -409,7 +745,7 @@ ErrorCode TemplateEngine::render(
                         if (c > 0) {
                             src_body << ",";
                         }
-                        src_body << payload.channels[c];
+                        src_body << sanitize_krl_comment_field(payload.channels[c]);
                     }
                     src_body << "\n";
                 }
@@ -421,17 +757,65 @@ ErrorCode TemplateEngine::render(
     }
     summary_oss << "]";
 
+    if (is_real_weld && open_seam_idx != 0) {
+        error_message = "模板渲染失败：引弧步骤（Arc_On）缺少配对的收弧步骤（Arc_Off）。";
+        return ErrorCode::KA_TEMPLATE_RENDER_FAILED;
+    }
+
+    std::ostringstream weld_dat_body;
+    if (is_real_weld && !seam_decls.empty()) {
+        for (std::size_t s = 0; s < seam_decls.size(); ++s) {
+            if (s > 0) {
+                weld_dat_body << "\n";
+            }
+            const auto &sd = seam_decls[s];
+            const auto &as = sd.bundle.as_wdat;
+            const auto &aw = sd.bundle.aw_wdat;
+            const auto &ac = sd.bundle.ac_wdat;
+            const auto &wv = sd.bundle.wv_wdat;
+
+            weld_dat_body << "DECL AS_WDAT AS_WDAT" << sd.index
+                          << "={JobModeId " << as.job_mode_id
+                          << ", ParamSetId " << as.param_set_id
+                          << ", Velocity " << fmt_krl_real(as.velocity)
+                          << ", Channel1 " << fmt_krl_real(as.channel1)
+                          << ", Channel2 " << fmt_krl_real(as.channel2) << "}\n";
+            weld_dat_body << "DECL AW_WDAT AW_WDAT" << sd.index
+                          << "={JobModeId " << aw.job_mode_id
+                          << ", ParamSetId " << aw.param_set_id
+                          << ", Velocity " << fmt_krl_real(aw.velocity)
+                          << ", Channel1 " << fmt_krl_real(aw.channel1)
+                          << ", Channel2 " << fmt_krl_real(aw.channel2) << "}\n";
+            weld_dat_body << "DECL AC_WDAT AC_WDAT" << sd.index
+                          << "={JobModeId " << ac.job_mode_id
+                          << ", ParamSetId " << ac.param_set_id
+                          << ", CraterTime " << fmt_krl_real(ac.crater_time)
+                          << ", Channel1 " << fmt_krl_real(ac.channel1)
+                          << ", Channel2 " << fmt_krl_real(ac.channel2) << "}\n";
+            weld_dat_body << "DECL WV_WDAT WV_WDAT" << sd.index
+                          << "={Pattern " << wv.pattern
+                          << ", Length " << fmt_krl_real(wv.length)
+                          << ", Amplitude " << fmt_krl_real(wv.amplitude)
+                          << ", Angle " << fmt_krl_real(wv.angle) << "}\n";
+        }
+        weld_dat_body << "\nDECL ATBg_ErrSetField ATBg_StartErrSetField["
+                      << seam_decls.size() << "]\n";
+        weld_dat_body << "DECL ATBg_ErrSetField ATBg_WeldErrSetField["
+                      << seam_decls.size() << "]";
+    }
+
     const std::unordered_map<std::string, std::string> values{
-        {"PROGRAM_NAME", job_ir.program_name},
-        {"JOB_ID", job_ir.job_id},
-        {"TRACE_ID", job_ir.trace_id},
+        {"PROGRAM_NAME", sanitize_krl_comment_field(job_ir.program_name)},
+        {"JOB_ID", sanitize_krl_comment_field(job_ir.job_id)},
+        {"TRACE_ID", sanitize_krl_comment_field(job_ir.trace_id)},
         {"TOOL_ID", std::to_string(tool_no)},
         {"BASE_ID", std::to_string(base_no)},
-        {"WDAT_NAME", wdat_name.empty() ? "NONE" : wdat_name},
+        {"WDAT_NAME", wdat_name.empty() ? "NONE" : sanitize_krl_comment_field(wdat_name)},
         {"SEAM_ID", std::to_string(job_ir.seam_id)},
         {"STEP_SUMMARY", summary_oss.str()},
         {"MOTION_STATEMENTS", src_body.str()},
         {"DATA_DECLS", dat_body.str()},
+        {"WELD_DATA_DECLS", weld_dat_body.str()},
     };
 
     std::string rendered_src;

@@ -21,7 +21,8 @@
   "min_angle_deg": -180.0,
   "max_angle_deg": 180.0,
   "wdat_allowlist": [
-    "WDAT_DEMO_01"
+    "WDAT_DEMO_01",
+    "WDAT_DEMO_02"
   ],
   "allowed_measure_channels": [
     "current",

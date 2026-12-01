@@ -18,9 +18,10 @@ struct MapperConfig {
     uint32_t default_seam_id{1};
 
     std::unordered_map<std::string, int> tool_id_map{{"welding_torch_01", 1}};
-    std::unordered_map<std::string, int> frame_id_map{{"base", 1}};
+    std::unordered_map<std::string, int> frame_id_map{{"base", 0}};
     std::unordered_map<std::string, std::string> recipe_wdat_map{
-        {"WELD_PROGRAM_01", "WDAT_DEMO_01"}};
+        {"WELD_PROGRAM_01", "WDAT_DEMO_01"},
+        {"WELD_PROGRAM_02", "WDAT_DEMO_02"}};
 };
 
 //语义映射器，负责将Goal中的原始数据打包为IR结构体

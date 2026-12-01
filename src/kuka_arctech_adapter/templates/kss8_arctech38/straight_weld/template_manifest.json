@@ -1,12 +1,13 @@
 {
-  "template_id": "kss8_arctech38/straight_weld@1.0-placeholder",
+  "template_id": "kss8_arctech38/straight_weld@1.1-draft",
   "kss_version": "8.x",
   "arctech_version": "3.8",
   "dry_run_only": false,
   "verified_on_krc": false,
-  "source_reference": "placeholder_pending_smarthmi_arctech_export",
+  "source_reference": "Weld_RobotA/B colleague draft + test1120 INI/motion structure",
   "declared_wdats": [
-    "WDAT_DEMO_01"
+    "WDAT_DEMO_01",
+    "WDAT_DEMO_02"
   ],
   "allowed_placeholders": [
     "PROGRAM_NAME",
@@ -18,6 +19,7 @@
     "SEAM_ID",
     "STEP_SUMMARY",
     "MOTION_STATEMENTS",
-    "DATA_DECLS"
+    "DATA_DECLS",
+    "WELD_DATA_DECLS"
   ]
 }

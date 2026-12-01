@@ -1,0 +1,64 @@
+{
+  "recipes": {
+    "WDAT_DEMO_01": {
+      "as_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 1,
+        "Velocity": 0.01,
+        "Channel1": 150.0,
+        "Channel2": 18.0
+      },
+      "aw_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 1,
+        "Velocity": 0.01,
+        "Channel1": 180.0,
+        "Channel2": 22.0
+      },
+      "ac_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 1,
+        "CraterTime": 0.5,
+        "Channel1": 100.0,
+        "Channel2": 15.0
+      },
+      "wv_wdat": {
+        "Pattern": "#Triangle",
+        "Length": 3.0,
+        "Amplitude": 2.0,
+        "Angle": 0.0
+      }
+    },
+    "WDAT_DEMO_02": {
+      "as_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 2,
+        "Velocity": 0.008,
+        "Channel1": 170.0,
+        "Channel2": 19.0
+      },
+      "aw_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 2,
+        "Velocity": 0.008,
+        "Channel1": 210.0,
+        "Channel2": 24.0
+      },
+      "ac_wdat": {
+        "JobModeId": 0,
+        "ParamSetId": 2,
+        "CraterTime": 0.8,
+        "Channel1": 120.0,
+        "Channel2": 16.0
+      },
+      "wv_wdat": {
+        "Pattern": "#Triangle",
+        "Length": 4.0,
+        "Amplitude": 2.5,
+        "Angle": 0.0
+      }
+    }
+  },
+  "start_profile_overrides": {},
+  "crater_profile_overrides": {}
+}

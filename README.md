@@ -39,10 +39,11 @@ kuka_arctech_ws/
 │   │   │
 │   │   ├── config/                             #   运行期外部配置（热修改无需重编）
 │   │   │   ├── mapper.json                     #     程序名前缀、默认 seam_id、工具/基座/WDAT 映射表
-│   │   │   └── validator.json                  #     关节/笛卡尔限位、最大速度加速度、WDAT 与测量通道白名单
+│   │   │   ├── validator.json                  #     关节/笛卡尔限位、最大速度加速度、WDAT 与测量通道白名单
+│   │   │   └── weld_recipes.json               #     AS/AW/AC/WV_WDAT 焊接工艺参数组与起收弧覆盖配置
 │   │   ├── templates/kss8_arctech38/           #   KRL 黄金模板库
 │   │   │   ├── dry_run_motion/                 #     已验证纯运动/空跑黄金模板 (verified_on_krc: true)
-│   │   │   └── straight_weld/                  #     实焊占位模板 (verified_on_krc: false，非 Mock 模式拦截)
+│   │   │   └── straight_weld/                  #     实焊草稿模板 (Arc_On/Arc_Off + *_WDAT，verified_on_krc: false)
 │   │   ├── launch/kuka_arctech_adapter.launch.py
 │   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件 (KA-T01 ~ KA-T09)
 │   │
