@@ -1,6 +1,9 @@
 #ifndef TEMPLATE_ENGINE_H
 #define TEMPLATE_ENGINE_H
 
+// 这个头文件声明了 KRL 黄金模板渲染引擎（TemplateEngine），
+// 负责根据 IR 选择空跑或实焊模板，并用白名单占位符实例化出完整的 .src 与 .dat 程序包。
+
 #include <string>
 
 #include "error_code.h"

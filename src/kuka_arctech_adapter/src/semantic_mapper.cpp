@@ -1,4 +1,8 @@
+// 本文件实现 SemanticMapper：加载 config/mapper.json 映射表，逐条解析 7 类原子指令的 JSON 参数，
+// 完成坐标系/焊枪/配方名称映射与单位换算（米/四元数 -> 毫米/欧拉角），产出 KukaArcTechJobIR。
+
 #include "semantic_mapper.h"
+#include "package_path.h"
 #include "pose_conversion.h"
 
 #include <cctype>
@@ -6,7 +10,6 @@
 #include <fstream>
 #include <iostream>
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nlohmann/json.hpp>
 
 namespace {
@@ -105,14 +108,8 @@ bool parse_json_object(
 }  // namespace
 
 void SemanticMapper::read_config() {
-    std::filesystem::path config_path;
-    try {
-        const auto share_dir =
-            ament_index_cpp::get_package_share_directory("kuka_arctech_adapter");
-        config_path = std::filesystem::path(share_dir) / "config" / "mapper.json";
-    } catch (const std::exception &) {
-        config_path = std::filesystem::path("config") / "mapper.json";
-    }
+    const auto config_path =
+        utils::resolve_package_share_path(std::filesystem::path("config") / "mapper.json");
 
     if (!std::filesystem::exists(config_path)) {
         std::cerr << "[SemanticMapper] 未找到配置文件，使用默认映射："

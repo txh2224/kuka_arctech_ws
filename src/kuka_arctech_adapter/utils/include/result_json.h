@@ -1,6 +1,8 @@
 #ifndef UTILS_RESULT_JSON_H
 #define UTILS_RESULT_JSON_H
 
+// 这个头文件提供按 A/B 冻结契约组装 result_json、逐步结果（step_results）和执行证据（evidence）的工具函数。
+
 #include <string>
 
 #include <atomic_adapter_interfaces/action/execute_backend_job.hpp>

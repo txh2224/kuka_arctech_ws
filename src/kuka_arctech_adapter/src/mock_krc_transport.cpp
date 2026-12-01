@@ -1,3 +1,5 @@
+// 本文件实现 MockKrcTransport：在内存中模拟 KRC 探活、程序部署、启停、焊缝许可握手与故障注入。
+
 #include "mock_krc_transport.h"
 
 MockKrcTransport::MockKrcTransport(MockTransportOptions options)

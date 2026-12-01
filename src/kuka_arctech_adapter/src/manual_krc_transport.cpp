@@ -1,3 +1,6 @@
+// 本文件实现 ManualKrcTransport：通过临时文件 + rename 原子落盘导出 KRL 程序包，
+// 并在未直连真机时如实报告离线状态与拒绝自动启停请求。
+
 #include "manual_krc_transport.h"
 
 #include <filesystem>

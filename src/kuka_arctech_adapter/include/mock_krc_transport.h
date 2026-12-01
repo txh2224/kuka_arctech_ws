@@ -1,6 +1,9 @@
 #ifndef MOCK_KRC_TRANSPORT_H
 #define MOCK_KRC_TRANSPORT_H
 
+// 这个头文件定义了无真机环境下的仿真控制器实现（MockKrcTransport）及故障注入选项，
+// 用于离线全链路联调与 CI 自动化单测。
+
 #include <mutex>
 #include <string>
 #include <vector>

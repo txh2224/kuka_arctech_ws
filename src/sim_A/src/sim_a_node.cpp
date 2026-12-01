@@ -1,3 +1,6 @@
+// 本文件实现 SimANode：解析 config/*.json 测试作业文件，向 /adapter/kuka_arctech/execute_job 发送 Goal，
+// 并在终端彩色打印实时执行进度、返回结果摘要及可选的停机取消测试。
+
 #include "sim_a_node.h"
 
 #include <chrono>

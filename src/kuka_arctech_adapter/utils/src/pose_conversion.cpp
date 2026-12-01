@@ -1,3 +1,5 @@
+// 本文件实现 ROS 坐标系位姿与 KUKA 内旋 ZYX 欧拉角（A 绕 Z、B 绕 Y、C 绕 X）及毫米单位之间的双向数学转换。
+
 #include "pose_conversion.h"
 
 #include <algorithm>

@@ -1,72 +1,32 @@
+// 本文件实现 StaticChecker：对渲染产出的 .src / .dat 执行部署前静态安全门检查，
+// 包括 DEF/DEFDAT 与 END/ENDDAT 结构、占位符残留、Arc_On/Arc_Off 配对、WDAT 白名单和未验证模板拦截，
+// 校验通过后计算 SHA-256 摘要并组装 artifact_manifest.json。
+
 #include "static_checker.h"
+#include "krl_utils.h"
+#include "package_path.h"
 #include "sha256.h"
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nlohmann/json.hpp>
 
 namespace {
-
-std::string default_validator_config_path() {
-    try {
-        const auto share_dir =
-            ament_index_cpp::get_package_share_directory("kuka_arctech_adapter");
-        return share_dir + "/config/validator.json";
-    } catch (const std::exception &) {
-        return "config/validator.json";
-    }
-}
-
-bool is_valid_krl_program_name(const std::string &name, std::size_t max_len) {
-    if (name.empty() || name.size() > max_len) {
-        return false;
-    }
-    if (!std::isalpha(static_cast<unsigned char>(name.front()))) {
-        return false;
-    }
-    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
-        return std::isalnum(c) || c == '_';
-    });
-}
-
-std::string trim_line(const std::string &s) {
-    std::size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
-        ++b;
-    }
-    std::size_t e = s.size();
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
-        --e;
-    }
-    return s.substr(b, e - b);
-}
-
-std::string to_upper_ascii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::toupper(c));
-    });
-    return s;
-}
-
-std::string strip_krl_comment(const std::string &raw_line) {
-    const std::size_t semi = raw_line.find(';');
-    return trim_line(semi == std::string::npos ? raw_line : raw_line.substr(0, semi));
-}
 
 // 检查非注释代码行中是否存在匹配的 DEF / DEFDAT 头声明（兼容 1 个或多个空白符及 KRL 大小写不敏感）
 bool has_krl_header_decl(
     const std::string &content,
     const std::string &keyword_upper,
     const std::string &program_name) {
-    const std::string target_prog = to_upper_ascii(program_name);
+    const std::string target_prog = utils::to_upper_ascii(program_name);
     std::istringstream iss(content);
     std::string raw_line;
     while (std::getline(iss, raw_line)) {
-        const std::string code = to_upper_ascii(strip_krl_comment(raw_line));
+        const std::string code = utils::to_upper_ascii(utils::strip_krl_comment(raw_line));
         if (code.rfind(keyword_upper, 0) != 0) {
             continue;
         }
@@ -113,7 +73,9 @@ bool contains_krl_token(const std::string &upper_code, const std::string &token)
 }  // namespace
 
 StaticChecker::StaticChecker() {
-    load_config(default_validator_config_path());
+    load_config(
+        utils::resolve_package_share_path(std::filesystem::path("config") / "validator.json")
+            .string());
 }
 
 StaticChecker::StaticChecker(const std::string &validator_config_path) {
@@ -155,7 +117,7 @@ ErrorCode StaticChecker::check_and_build_manifest(
     ProgramPackage &pkg,
     std::string &error_message) const {
     // 1. 程序名规范检查
-    if (!is_valid_krl_program_name(pkg.program_name, max_program_name_length_)) {
+    if (!utils::is_valid_krl_program_name(pkg.program_name, max_program_name_length_)) {
         error_message = "静态检查失败：KRL 程序名 '" + pkg.program_name + "' 不合法。";
         return ErrorCode::KA_STATIC_CHECK_FAILED;
     }
@@ -181,7 +143,7 @@ ErrorCode StaticChecker::check_and_build_manifest(
         std::string line;
         std::string last;
         while (std::getline(iss, line)) {
-            const std::string t = trim_line(line);
+            const std::string t = utils::trim_krl_line(line);
             if (!t.empty()) {
                 last = t;
             }
@@ -215,7 +177,7 @@ ErrorCode StaticChecker::check_and_build_manifest(
         std::istringstream iss(pkg.src_content);
         std::string raw_line;
         while (std::getline(iss, raw_line)) {
-            const std::string code = to_upper_ascii(strip_krl_comment(raw_line));
+            const std::string code = utils::to_upper_ascii(utils::strip_krl_comment(raw_line));
             if (code.empty()) {
                 continue;
             }

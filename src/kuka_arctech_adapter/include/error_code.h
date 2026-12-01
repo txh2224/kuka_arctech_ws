@@ -1,6 +1,9 @@
 #ifndef ERROR_CODE_H
 #define ERROR_CODE_H
 
+// 这个头文件定义了适配器内部统一使用的业务错误码枚举（ErrorCode）及其字符串转换函数，
+// 对齐 A/B 接口冻结契约中的 11 类 KA_* 错误码定义。
+
 #include <stdexcept>
 
 // 内部成功状态与规格书第 12 节定义的业务错误码

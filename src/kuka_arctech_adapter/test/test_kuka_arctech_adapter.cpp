@@ -1,3 +1,7 @@
+// 本文件为 kuka_arctech_adapter 的 GTest 单元测试套件，
+// 覆盖 7 类指令映射与参数校验、黄金模板渲染与静态安全门、Mock/Manual 传输层与故障注入、
+// 公共工具层（KRL 清洗校验 / 时间戳 / 路径解析）、DebugRecorder 审计日志及 AdapterNode 端到端流水线。
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -12,16 +16,21 @@
 
 #include <nlohmann/json.hpp>
 
+#include "adapter_node.h"
 #include "debug_recorder.h"
 #include "error_code.h"
 #include "job_ir.h"
 #include "job_validator.h"
+#include "krl_utils.h"
 #include "manual_krc_transport.h"
 #include "mock_krc_transport.h"
+#include "package_path.h"
 #include "program_executor.h"
 #include "semantic_mapper.h"
 #include "static_checker.h"
 #include "template_engine.h"
+#include "time_utils.h"
+#include "weld_recipe_loader.h"
 
 namespace {
 
@@ -566,6 +575,8 @@ TEST(KukaArcTechAdapterTest, KA_T08_StepTimeoutTriggersStop) {
     const auto res = executor.execute(ir, stop_flag, nullptr, nullptr);
     EXPECT_EQ(res.outcome, ExecutionOutcome::FAILED);
     EXPECT_EQ(res.error_code, ErrorCode::KA_PROGRAM_TIMEOUT);
+    EXPECT_NE(res.message.find("执行超过 25ms"), std::string::npos);
+    EXPECT_EQ(res.message.find("timeout_ms="), std::string::npos);
 }
 
 TEST(KukaArcTechAdapterTest, StepTimeoutCrossedDuringFinalWaitTriggersStop) {
@@ -814,4 +825,316 @@ TEST(KukaArcTechAdapterTest, DebugRecorderCapturesTrafficAndDeduplicatesStatus) 
     EXPECT_EQ(events[6].at("program_state"), "RUNNING");
     EXPECT_EQ(events[7].at("stamp").at("sec"), 11);
     EXPECT_EQ(events[7].at("program_state"), "STOPPED");
+}
+
+// 公共工具层单测：KRL 名称/枚举校验、注释清洗、CRLF/实数格式化、UTC 时间戳与包路径回退
+TEST(KukaArcTechAdapterTest, SharedUtilsKrlTimeAndPackagePath) {
+    EXPECT_EQ(utils::check_krl_program_name("", 24), utils::KrlNameError::EMPTY);
+    EXPECT_EQ(
+        utils::check_krl_program_name("AI_THIS_PROGRAM_NAME_IS_TOO_LONG_25", 24),
+        utils::KrlNameError::TOO_LONG);
+    EXPECT_EQ(utils::check_krl_program_name("1BAD_START", 24), utils::KrlNameError::NON_ALPHA_START);
+    EXPECT_EQ(utils::check_krl_program_name("_BAD_START", 24), utils::KrlNameError::NON_ALPHA_START);
+    EXPECT_EQ(utils::check_krl_program_name("AI-BAD", 24), utils::KrlNameError::INVALID_CHAR);
+    EXPECT_EQ(utils::check_krl_program_name("AI_GOOD_01", 24), utils::KrlNameError::OK);
+    EXPECT_TRUE(utils::is_valid_krl_program_name("AI_GOOD_01", 24));
+
+    EXPECT_TRUE(utils::is_valid_krl_enum_literal("#Triangle"));
+    EXPECT_TRUE(utils::is_valid_krl_enum_literal("#StdArcOn"));
+    EXPECT_FALSE(utils::is_valid_krl_enum_literal("Triangle"));
+    EXPECT_FALSE(utils::is_valid_krl_enum_literal("#"));
+    EXPECT_FALSE(utils::is_valid_krl_enum_literal("#1Bad"));
+    EXPECT_FALSE(utils::is_valid_krl_enum_literal("#Bad;Inject"));
+
+    EXPECT_EQ(utils::sanitize_krl_comment_field("line1\r\nArc_On\nSLIN"), "line1  Arc_On SLIN");
+    EXPECT_EQ(utils::strip_krl_comment("  DEF AI_TEST( ) ; trailing comment \r\n"), "DEF AI_TEST( )");
+    EXPECT_EQ(utils::to_crlf("A\nB\r\nC\rD\n"), "A\r\nB\r\nCD\r\n");
+    EXPECT_EQ(utils::format_krl_real(-1e-15), "0.0");
+    EXPECT_EQ(utils::format_krl_real(0.015), "0.015");
+    EXPECT_EQ(utils::format_krl_real(199.0), "199.0");
+
+    const auto epoch = std::chrono::system_clock::time_point{};
+    EXPECT_EQ(utils::format_utc_iso8601(epoch), "1970-01-01T00:00:00.000Z");
+    EXPECT_EQ(
+        utils::format_utc_iso8601(epoch + std::chrono::milliseconds(1045)),
+        "1970-01-01T00:00:01.045Z");
+    const std::string now_iso = utils::utc_now_iso8601();
+    EXPECT_EQ(now_iso.size(), 24u);
+    EXPECT_EQ(now_iso.back(), 'Z');
+
+    const auto fallback =
+        utils::resolve_package_share_path("config/nonexistent.json", "nonexistent_pkg_xyz_123");
+    EXPECT_EQ(fallback, std::filesystem::path("config/nonexistent.json"));
+}
+
+// KRL 注释换行防注入、焊缝起收弧渲染配对与 weld_recipes.json 非法枚举拦截测试
+TEST(KukaArcTechAdapterTest, CommentNewlineSanitizationAndWeldRecipeValidation) {
+    namespace fs = std::filesystem;
+    TemplateEngine engine(templates_root_path());
+    StaticChecker checker(validator_config_path());
+    std::string err_msg;
+
+    // 1. dry_run=true 时向元信息和步骤字段注入 \r\n 与伪造 Arc_On / SLIN 指令，渲染后不得逃逸出注释行
+    KukaArcTechJobIR ir;
+    ir.job_id = "job_inject\r\nSLIN XP99";
+    ir.trace_id = "trace\nArc_On(1, AS_WDAT1)";
+    ir.program_name = "AI_INJECT_SAFE";
+    ir.dry_run = true;
+
+    JobStep s_joint;
+    s_joint.index = 0;
+    s_joint.instruction_id = "ROB-010\nArc_On";
+    s_joint.instance_id = "inst_j\r\nSLIN XP99";
+    MoveJointStep j_payload;
+    j_payload.joint_names = {"A1", "A2", "A3", "A4", "A5", "A6"};
+    j_payload.target_rad = {0.0, -0.5, 1.0, 0.0, 0.5, 0.0};
+    j_payload.max_velocity_rad_s = 1.0;
+    j_payload.max_acceleration_rad_s2 = 5.0;
+    s_joint.payload = j_payload;
+    ir.steps.push_back(s_joint);
+
+    JobStep s_arc_on;
+    s_arc_on.index = 1;
+    s_arc_on.instruction_id = "WLD-015";
+    s_arc_on.instance_id = "inst_on";
+    s_arc_on.payload = ArcStartStep{"START_01\r\nArc_On(1, AS_WDAT1)", 5000};
+    ir.steps.push_back(s_arc_on);
+
+    JobStep s_arc_off;
+    s_arc_off.index = 2;
+    s_arc_off.instruction_id = "WLD-016";
+    s_arc_off.instance_id = "inst_off";
+    s_arc_off.payload = ArcStopStep{"CRATER_01\nSLIN XP99"};
+    ir.steps.push_back(s_arc_off);
+
+    JobStep s_meas;
+    s_meas.index = 3;
+    s_meas.instruction_id = "WLD-024";
+    s_meas.instance_id = "inst_meas";
+    s_meas.payload = MeasureProcessStep{{"current\nSLIN XP99", "voltage"}};
+    ir.steps.push_back(s_meas);
+
+    ProgramPackage pkg;
+    ASSERT_EQ(engine.render(ir, pkg, err_msg), ErrorCode::OK) << err_msg;
+    ASSERT_EQ(checker.check_and_build_manifest(ir, "MOCK", pkg, err_msg), ErrorCode::OK) << err_msg;
+
+    std::istringstream iss(pkg.src_content);
+    for (std::string line; std::getline(iss, line);) {
+        const std::string code = utils::strip_krl_comment(line);
+        EXPECT_EQ(code.find("XP99"), std::string::npos) << code;
+    }
+
+    // 2. 实焊渲染阶段对未闭合/嵌套/孤立起收弧的防御校验
+    KukaArcTechJobIR bad_weld_ir;
+    bad_weld_ir.job_id = "bad_weld";
+    bad_weld_ir.trace_id = "trace_bad_weld";
+    bad_weld_ir.program_name = "AI_BAD_WELD";
+    bad_weld_ir.dry_run = false;
+
+    JobStep s_recipe;
+    s_recipe.index = 0;
+    s_recipe.instruction_id = "WLD-003";
+    s_recipe.instance_id = "r1";
+    s_recipe.payload = RecipeSelectStep{"WELD_PROGRAM_01", "WDAT_DEMO_01"};
+
+    JobStep s_real_on;
+    s_real_on.index = 1;
+    s_real_on.instruction_id = "WLD-015";
+    s_real_on.instance_id = "on1";
+    s_real_on.payload = ArcStartStep{"START_01", 5000};
+
+    JobStep s_real_off;
+    s_real_off.index = 2;
+    s_real_off.instruction_id = "WLD-016";
+    s_real_off.instance_id = "off1";
+    s_real_off.payload = ArcStopStep{"CRATER_01"};
+
+    // 仅有引弧缺少收弧 -> KA_TEMPLATE_RENDER_FAILED
+    bad_weld_ir.steps = {s_recipe, s_real_on};
+    EXPECT_EQ(engine.render(bad_weld_ir, pkg, err_msg), ErrorCode::KA_TEMPLATE_RENDER_FAILED);
+
+    // 嵌套引弧 -> KA_TEMPLATE_RENDER_FAILED
+    bad_weld_ir.steps = {s_recipe, s_real_on, s_real_on, s_real_off};
+    EXPECT_EQ(engine.render(bad_weld_ir, pkg, err_msg), ErrorCode::KA_TEMPLATE_RENDER_FAILED);
+
+    // 无前置引弧直接收弧 -> KA_TEMPLATE_RENDER_FAILED
+    bad_weld_ir.steps = {s_recipe, s_real_off};
+    EXPECT_EQ(engine.render(bad_weld_ir, pkg, err_msg), ErrorCode::KA_TEMPLATE_RENDER_FAILED);
+
+    // 3. weld_recipes.json 中非法 Pattern 枚举字面量拦截
+    const fs::path bad_recipe_path =
+        fs::temp_directory_path() / "kuka_test_bad_weld_recipes.json";
+    struct TempFileGuard {
+        fs::path p;
+        ~TempFileGuard() {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    } guard{bad_recipe_path};
+
+    {
+        std::ofstream ofs(bad_recipe_path, std::ios::trunc);
+        ofs << R"({
+  "recipes": {
+    "WDAT_DEMO_01": {
+      "as_wdat": {"JobModeId": 0, "ParamSetId": 1, "Velocity": 0.01, "Channel1": 150.0, "Channel2": 18.0},
+      "aw_wdat": {"JobModeId": 0, "ParamSetId": 1, "Velocity": 0.01, "Channel1": 180.0, "Channel2": 20.0},
+      "ac_wdat": {"JobModeId": 0, "ParamSetId": 1, "CraterTime": 0.5, "Channel1": 100.0, "Channel2": 15.0},
+      "wv_wdat": {"Pattern": "TriangleWithoutHash", "Length": 3.0, "Amplitude": 2.0, "Angle": 0.0}
+    }
+  }
+})";
+    }
+    WeldRecipesConfig loaded_cfg;
+    EXPECT_FALSE(load_weld_recipes_config(bad_recipe_path, loaded_cfg, err_msg));
+}
+
+// 步骤故障或焊缝许可失败后若停机也失败，统一升级为 KA_STOP_FAILED 并保留复合证据
+TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
+    SemanticMapper mapper;
+    std::string err_msg;
+
+    // 1. ArcTech 故障 + 停机失败 -> KA_STOP_FAILED
+    auto fault_goal = make_goal("fault_and_stop_fail", true);
+    fault_goal.instructions.push_back(make_joint_inst("inst_1"));
+    fault_goal.instructions.push_back(make_joint_inst("inst_2"));
+    KukaArcTechJobIR fault_ir;
+    ASSERT_EQ(mapper.map(fault_goal, fault_ir, err_msg), ErrorCode::OK);
+
+    MockTransportOptions fault_opts;
+    fault_opts.injected_fault_code = "ARC_10134";
+    fault_opts.injected_fault_message = "Arc ignition lost";
+    fault_opts.fail_stop = true;
+    auto fault_transport = std::make_shared<MockKrcTransport>(fault_opts);
+    ProgramExecutor fault_exec(fault_transport, 10);
+    std::atomic<bool> stop_flag{false};
+
+    const auto fault_res = fault_exec.execute(fault_ir, stop_flag, nullptr, nullptr);
+    EXPECT_EQ(fault_res.outcome, ExecutionOutcome::FAILED);
+    EXPECT_EQ(fault_res.error_code, ErrorCode::KA_STOP_FAILED);
+    const auto fault_doc = nlohmann::json::parse(fault_res.result_json);
+    ASSERT_EQ(fault_doc.at("step_results").size(), 2u);
+    EXPECT_EQ(fault_doc.at("step_results")[0].at("state").get<std::string>(), "FAILED");
+    EXPECT_EQ(fault_doc.at("step_results")[0].at("error_code").get<std::string>(), "KA_STOP_FAILED");
+    EXPECT_EQ(fault_doc.at("step_results")[1].at("state").get<std::string>(), "SKIPPED");
+    const std::string raw_ev = fault_doc.at("evidence").at("raw").get<std::string>();
+    EXPECT_NE(raw_ev.find("ARC_10134"), std::string::npos);
+    EXPECT_NE(raw_ev.find("stop_failed="), std::string::npos);
+
+    // 2. 焊缝许可拒绝 + 停机失败 -> KA_STOP_FAILED
+    auto seam_goal = make_goal("seam_and_stop_fail", false);
+    seam_goal.instructions.push_back(make_recipe_inst());
+    seam_goal.instructions.push_back(make_arc_start_inst());
+    seam_goal.instructions.push_back(make_arc_stop_inst());
+    KukaArcTechJobIR seam_ir;
+    ASSERT_EQ(mapper.map(seam_goal, seam_ir, err_msg), ErrorCode::OK);
+
+    MockTransportOptions seam_opts;
+    seam_opts.deny_seam_permission = true;
+    seam_opts.fail_stop = true;
+    auto seam_transport = std::make_shared<MockKrcTransport>(seam_opts);
+    ProgramExecutor seam_exec(seam_transport, 10);
+
+    const auto seam_res = seam_exec.execute(seam_ir, stop_flag, nullptr, nullptr);
+    EXPECT_EQ(seam_res.outcome, ExecutionOutcome::FAILED);
+    EXPECT_EQ(seam_res.error_code, ErrorCode::KA_STOP_FAILED);
+    const auto seam_doc = nlohmann::json::parse(seam_res.result_json);
+    ASSERT_EQ(seam_doc.at("step_results").size(), 3u);
+    EXPECT_EQ(seam_doc.at("step_results")[1].at("error_code").get<std::string>(), "KA_STOP_FAILED");
+    EXPECT_EQ(seam_doc.at("step_results")[2].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_NE(
+        seam_doc.at("evidence").at("raw").get<std::string>().find("seam_permission_denied"),
+        std::string::npos);
+}
+
+// AdapterNode 扁平化流水线端到端单测：覆盖非法拒绝、只读查询直通与运动作业执行
+TEST(KukaArcTechAdapterTest, AdapterNodePipelineEndToEnd) {
+    struct RclcppSession {
+        bool initialized_here{false};
+        RclcppSession() {
+            if (!rclcpp::ok()) {
+                rclcpp::init(0, nullptr);
+                initialized_here = true;
+            }
+        }
+        ~RclcppSession() {
+            if (initialized_here && rclcpp::ok()) {
+                rclcpp::shutdown();
+            }
+        }
+    } session;
+
+    rclcpp::NodeOptions opts;
+    opts.append_parameter_override("transport_mode", "mock");
+    opts.append_parameter_override("templates_dir", templates_root_path());
+    opts.append_parameter_override("debug_dir", "");
+
+    auto adapter = std::make_shared<AdapterNode>(opts);
+    auto client_node = std::make_shared<rclcpp::Node>("test_adapter_client");
+    auto action_client = rclcpp_action::create_client<AdapterNode::ExecuteBackendJob>(
+        client_node, "/adapter/kuka_arctech/execute_job");
+
+    rclcpp::executors::MultiThreadedExecutor exec;
+    exec.add_node(adapter);
+    exec.add_node(client_node);
+    std::thread spin_thread([&]() { exec.spin(); });
+
+    struct SpinGuard {
+        rclcpp::executors::MultiThreadedExecutor &exec;
+        std::thread &thread;
+        ~SpinGuard() {
+            exec.cancel();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } spin_guard{exec, spin_thread};
+
+    ASSERT_TRUE(action_client->wait_for_action_server(std::chrono::seconds(5)));
+
+    auto send_and_wait = [&](const ExecuteGoal &goal) {
+        auto gh_future = action_client->async_send_goal(goal);
+        EXPECT_EQ(gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        auto gh = gh_future.get();
+        EXPECT_NE(gh, nullptr);
+        auto res_future = action_client->async_get_result(gh);
+        EXPECT_EQ(res_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+        return res_future.get();
+    };
+
+    // 1. 外层字段非法（backend 不匹配）-> ABORTED + KA_JOB_INVALID + 全量 step_results
+    auto invalid_goal = make_goal("node_invalid_backend", true);
+    invalid_goal.backend = "unsupported_backend";
+    invalid_goal.instructions.push_back(make_joint_inst("inst_bad"));
+    const auto invalid_res = send_and_wait(invalid_goal);
+    EXPECT_EQ(invalid_res.code, rclcpp_action::ResultCode::ABORTED);
+    EXPECT_FALSE(invalid_res.result->success);
+    EXPECT_EQ(invalid_res.result->error_code, "KA_JOB_INVALID");
+    EXPECT_EQ(
+        nlohmann::json::parse(invalid_res.result->result_json).at("step_results").size(), 1u);
+
+    // 2. 纯只读测量查询作业（WLD-024）-> SUCCEEDED 且跳过模板渲染
+    auto query_goal = make_goal("node_query_only", true);
+    query_goal.instructions.push_back(make_measure_inst());
+    const auto query_res = send_and_wait(query_goal);
+    EXPECT_EQ(query_res.code, rclcpp_action::ResultCode::SUCCEEDED);
+    EXPECT_TRUE(query_res.result->success);
+    EXPECT_TRUE(query_res.result->error_code.empty());
+    EXPECT_EQ(query_res.result->artifact_manifest_json, "{}");
+    EXPECT_TRUE(
+        nlohmann::json::parse(query_res.result->result_json).value("query_only", false));
+
+    // 3. 标准运动作业 -> SUCCEEDED + 生成完整 SHA-256 清单与逐步结果
+    auto motion_goal = make_goal("node_motion_ok", true);
+    motion_goal.instructions.push_back(make_joint_inst("inst_m1"));
+    motion_goal.instructions.push_back(make_linear_inst("inst_m2"));
+    const auto motion_res = send_and_wait(motion_goal);
+    EXPECT_EQ(motion_res.code, rclcpp_action::ResultCode::SUCCEEDED);
+    EXPECT_TRUE(motion_res.result->success);
+    EXPECT_TRUE(motion_res.result->error_code.empty());
+    const auto manifest = nlohmann::json::parse(motion_res.result->artifact_manifest_json);
+    EXPECT_FALSE(manifest.at("src_sha256").get<std::string>().empty());
+    EXPECT_FALSE(manifest.at("dat_sha256").get<std::string>().empty());
+    EXPECT_EQ(
+        nlohmann::json::parse(motion_res.result->result_json).at("step_results").size(), 2u);
 }

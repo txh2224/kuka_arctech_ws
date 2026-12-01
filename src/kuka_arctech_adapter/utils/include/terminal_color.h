@@ -1,6 +1,8 @@
 #ifndef UTILS_TERMINAL_COLOR_H
 #define UTILS_TERMINAL_COLOR_H
 
+// 这个头文件集中定义终端日志高亮所用的 ANSI 转义颜色常量。
+
 namespace utils::terminal_color {
 
 // ANSI 终端颜色码。彩色文本末尾追加 kReset，恢复终端默认样式。

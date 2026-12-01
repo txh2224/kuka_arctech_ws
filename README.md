@@ -23,6 +23,7 @@ kuka_arctech_ws/
 │   │   │   ├── semantic_mapper.*               #     语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR
 │   │   │   ├── job_ir.h / error_code.h         #     内部中间表示 (IR) 与 11 个标准 KA_* 错误码定义
 │   │   │   ├── template_engine.*               #     模板引擎：白名单占位符渲染生成 KRL .src / .dat
+│   │   │   ├── weld_recipe_loader.*            #     焊接工艺配方加载器：解析 weld_recipes.json 并生成 *_WDAT 声明
 │   │   │   ├── static_checker.*                #     静态检查器：语法/成对指令/未验证模板安全门 + Manifest 生成
 │   │   │   ├── program_executor.*              #     作业执行编排器：只读分流、PLC 焊缝握手、超时/取消与结果汇总
 │   │   │   ├── krc_transport.h                 #     控制器传输抽象接口 (IKrcTransport)
@@ -31,9 +32,12 @@ kuka_arctech_ws/
 │   │   │
 │   │   ├── utils/                              #   [支撑层] 无状态通用工具与旁路诊断库
 │   │   │   └── include/ & src/
+│   │   │       ├── krl_utils.*                 #     KRL 程序名/枚举校验、注释换行清洗、CRLF 与数值格式化
+│   │   │       ├── package_path.*              #     ROS 2 包 share 目录与本地路径回退解析
 │   │   │       ├── pose_conversion.*           #     ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
 │   │   │       ├── result_json.*               #     统一组装契约要求的 result_json / step_results / evidence
 │   │   │       ├── sha256.*                    #     生成 .src / .dat 的 SHA-256 指纹
+│   │   │       ├── time_utils.*                #     UTC ISO-8601 毫秒时间戳格式化
 │   │   │       ├── debug_recorder.*            #     异步后台写入 debug/*.jsonl 全链路通信审计日志
 │   │   │       └── terminal_color.h            #     终端日志 ANSI 状态配色常量
 │   │   │
@@ -107,10 +111,12 @@ flowchart TB
         subgraph Configs["配置与黄金模板资产"]
             CfgV["config/validator.json"]
             CfgM["config/mapper.json"]
+            CfgW["config/weld_recipes.json"]
             Tpls["templates/kss8_arctech38/*"]
         end
 
         subgraph Utils["通用支撑层 (utils/)"]
+            UKrl["krl_utils / package_path / time_utils<br/>KRL 清洗校验 · 路径解析 · UTC 时间戳"]
             UPose["pose_conversion<br/>米/四元数 ↔ 毫米/欧拉角"]
             UJson["result_json<br/>组装契约 JSON 结果"]
             USha["sha256<br/>文件指纹计算"]
@@ -132,9 +138,12 @@ flowchart TB
     CfgV -.-> ValIR
     CfgV -.-> Check
     CfgM -.-> Mapper
+    CfgW -.-> Tpl
     Tpls -.-> Tpl
 
     Mapper -.-> UPose
+    Tpl -.-> UKrl
+    Check -.-> UKrl
     UJson -.-> UPose
     Node -.-> UJson
     Exec -.-> UJson
@@ -149,7 +158,7 @@ flowchart TB
 | **接入控制层** | `AdapterNode` | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、500ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
 | **编译流水线** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) 限位、速度阈值、`seam_id` 上限与白名单 |
 | **编译流水线** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 读取 [`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
-| **编译流水线** | `TemplateEngine` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 下的 `template_manifest.json`、`golden.src`、`golden.dat` |
+| **编译流水线** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
 | **编译流水线** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) `wdat_allowlist`；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
 | **执行与传输层** | `ProgramExecutor` | `KukaArcTechJobIR` + 可选 `ProgramPackage` + `stop_requested` 原子标志 | `ExecutionResult`（终态、错误码、完整 N 条 `step_results`） | 独占调用 `IKrcTransport` 的部署/启停/焊缝握手接口；调用 `utils::result_json` 构造逐步证据 |
 | **执行与传输层** | `IKrcTransport` | 部署包、启停命令、`seam_id` 许可请求 | `TransportResult` / `SeamPermissionResult` | `MockKrcTransport`（仿真执行）与 `ManualKrcTransport`（`.tmp` + `rename` 原子导出至 `output/`） |
@@ -294,10 +303,10 @@ jq -c 'select(.job_id == "job_mock_002" or .current_job_id == "job_mock_002")' d
 
 - **已完成**：
   - 路线 A（ROS 2 契约闭环、7 类指令映射校验、单槽位互斥与 `KA_STOP_FAILED` 锁槽保护、`MockKrcTransport`）
-  - 路线 B（KSS 8.x `dry_run_motion` 黄金模板引擎、`StaticChecker` 安全门与 SHA-256 清单、`ManualKrcTransport` 原子落盘导出）
-  - `utils/` 工具层解耦、`DebugRecorder` JSONL 审计日志、`sim_A` 多场景测试集、自动化单测 `KA-T01 ~ KA-T09`（全绿通过）
+  - 路线 B（KSS 8.x `dry_run_motion` 已验证空跑模板、`straight_weld@1.1-draft` 实焊草稿模板与 `weld_recipes.json` 动态参数渲染、`StaticChecker` 安全门与 SHA-256 清单、`ManualKrcTransport` 原子落盘导出）
+  - `utils/` 公共工具层去重解耦（`krl_utils` / `package_path` / `time_utils` / `pose_conversion` / `result_json` / `sha256`）、`DebugRecorder` JSONL 审计日志、`sim_A` 多场景测试集、自动化单测套件（全绿通过）
 - **待现场条件具备后接入**：
-  - 在真实 KRC 示教器上导出含 `ARCON` / `ARCOFF` / `WDAT` 的验证版焊接模板，替换 `straight_weld` 占位模板
+  - 在真实 KRC 示教器上加载验证 `straight_weld` 实焊模板与 `weld_recipes.json` 工艺参数字段，确认无误后将 `verified_on_krc` 切换为 `true`
   - 实现连接真实 KRC / PLC 的 `VerifiedKrcTransport`（程序自动部署启停 + 实时电流电压采集）及现场验收测试 `KA-T10 ~ KA-T12`
 
 > **注意**：目前只有 Mock 模式能走到成功执行路径，`result_json.step_results` 中的观测数据（实际关节角与位姿、误差、电弧状态、电流电压等）全部是模拟值或目标值回填，每步完成也是靠计时判定，不是靠控制器反馈。尚未建立真实观测数据到 Result 的生成路径，非 Mock、非 Manual 模式会被执行器直接拒绝。逐字段清单、结构上缺失的接口以及上真机前要修的 KRL 问题，见 [真机接入清单](docs/hardware_integration.md)。

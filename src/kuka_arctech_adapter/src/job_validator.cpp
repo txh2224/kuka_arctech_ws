@@ -1,6 +1,10 @@
-#include "job_validator.h"
+// 本文件实现 JobValidator：读取 config/validator.json 阈值与白名单配置，
+// 完成外层 Goal 基础校验、IR 运动/工艺参数范围校验以及焊接指令成对时序校验。
 
-#include <cctype>
+#include "job_validator.h"
+#include "krl_utils.h"
+#include "package_path.h"
+
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -8,7 +12,6 @@
 #include <utility>
 #include <variant>
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <nlohmann/json.hpp>
 
 //有些数据需要从string中解析出来以后才能判断是否合法,下面这个函数是检查一些基本字段是否合法的函数,如果不合法就返回错误码,并且把错误信息写入error_message中
@@ -43,25 +46,21 @@ ErrorCode JobValidator::validate(
 ErrorCode JobValidator::validate_program_name(
     const std::string &program_name,
     std::string &error_message) const {
-    if (program_name.empty()) {
-        error_message = "program_name 不能为空。";
-        return ErrorCode::KA_JOB_INVALID;
-    }
-    if (program_name.size() > config_.max_program_name_length) {
-        error_message = "program_name 长度超过限制。";
-        return ErrorCode::KA_JOB_INVALID;
-    }
-    const unsigned char first = static_cast<unsigned char>(program_name.front());
-    if (!std::isalpha(first)) {
-        error_message = "program_name 必须以字母开头：" + program_name;
-        return ErrorCode::KA_JOB_INVALID;
-    }
-    for (char ch : program_name) {
-        const unsigned char uch = static_cast<unsigned char>(ch);
-        if (!std::isalnum(uch) && ch != '_') {
+    switch (utils::check_krl_program_name(program_name, config_.max_program_name_length)) {
+        case utils::KrlNameError::OK:
+            return ErrorCode::OK;
+        case utils::KrlNameError::EMPTY:
+            error_message = "program_name 不能为空。";
+            return ErrorCode::KA_JOB_INVALID;
+        case utils::KrlNameError::TOO_LONG:
+            error_message = "program_name 长度超过限制。";
+            return ErrorCode::KA_JOB_INVALID;
+        case utils::KrlNameError::NON_ALPHA_START:
+            error_message = "program_name 必须以字母开头：" + program_name;
+            return ErrorCode::KA_JOB_INVALID;
+        case utils::KrlNameError::INVALID_CHAR:
             error_message = "program_name 包含非法字符（仅允许字母、数字和下划线）：" + program_name;
             return ErrorCode::KA_JOB_INVALID;
-        }
     }
     return ErrorCode::OK;
 }
@@ -375,14 +374,8 @@ ErrorCode JobValidator::validate_ir(
 
 //读取配置文件，覆盖默认参数，可能以后上真机调试时才知道一些范围
 void JobValidator::read_config() {
-    std::filesystem::path config_path;
-    try {
-        const auto share_dir =
-            ament_index_cpp::get_package_share_directory("kuka_arctech_adapter");
-        config_path = std::filesystem::path(share_dir) / "config" / "validator.json";
-    } catch (const std::exception &) {
-        config_path = std::filesystem::path("config") / "validator.json";
-    }
+    const auto config_path =
+        utils::resolve_package_share_path(std::filesystem::path("config") / "validator.json");
 
     if (!std::filesystem::exists(config_path)) {
         std::cerr << "[JobValidator] 未找到配置文件，使用默认参数："

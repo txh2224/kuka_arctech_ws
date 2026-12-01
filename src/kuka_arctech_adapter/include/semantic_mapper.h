@@ -1,6 +1,9 @@
 #ifndef SEMANTIC_MAPPER_H
 #define SEMANTIC_MAPPER_H
 
+// 这个头文件定义了业务层到 KUKA 控制层的语义映射配置与映射器类（SemanticMapper），
+// 负责将 A 组发来的 AtomicInstruction 序列解析并转换为内部统一 IR（KukaArcTechJobIR）。
+
 #include <cstddef>
 #include <cstdint>
 #include <string>

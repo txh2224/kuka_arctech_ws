@@ -18,10 +18,14 @@ add_library(adapter_node_component SHARED
   src/semantic_mapper.cpp
   src/static_checker.cpp
   src/template_engine.cpp
+  src/weld_recipe_loader.cpp
   utils/src/debug_recorder.cpp
+  utils/src/krl_utils.cpp
+  utils/src/package_path.cpp
   utils/src/pose_conversion.cpp
   utils/src/result_json.cpp
   utils/src/sha256.cpp
+  utils/src/time_utils.cpp
 )
 target_compile_features(adapter_node_component PRIVATE cxx_std_17)
 target_include_directories(adapter_node_component PRIVATE

@@ -1,6 +1,9 @@
 #ifndef STATIC_CHECKER_H
 #define STATIC_CHECKER_H
 
+// 这个头文件声明了部署前 KRL 程序包静态检查器（StaticChecker），
+// 负责拦截语法结构缺失、未替换占位符、起收弧不成对、空跑误引弧及未验证模板，并生成 SHA-256 清单。
+
 #include <string>
 #include <unordered_set>
 

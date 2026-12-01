@@ -1,6 +1,8 @@
 #ifndef UTILS_SHA256_H
 #define UTILS_SHA256_H
 
+// 这个头文件提供零外部依赖的 SHA-256 十六进制摘要计算接口，用于生成 KRL 产物完整性指纹。
+
 #include <string>
 
 namespace utils {

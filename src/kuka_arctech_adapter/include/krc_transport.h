@@ -1,6 +1,9 @@
 #ifndef KRC_TRANSPORT_H
 #define KRC_TRANSPORT_H
 
+// 这个头文件定义了 KRL 程序包（ProgramPackage）、底层探活/部署/启停结果与状态结构，
+// 以及屏蔽控制器差异的传输层抽象接口（IKrcTransport）。
+
 #include <cstdint>
 #include <string>
 #include <vector>

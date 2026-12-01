@@ -1,8 +1,8 @@
+// 本文件实现契约要求的作业结果 JSON 组装逻辑，包括前置拒绝全量 SKIPPED 结果、
+// 步骤终态（FAILED / CANCELED / SKIPPED）结果以及 Mock 模式下的模拟观测输出。
+
 #include "result_json.h"
 
-#include <chrono>
-#include <ctime>
-#include <iomanip>
 #include <sstream>
 #include <type_traits>
 #include <utility>
@@ -11,25 +11,10 @@
 #include <nlohmann/json.hpp>
 
 #include "pose_conversion.h"
+#include "time_utils.h"
 
 namespace utils {
 namespace {
-
-// 生成带毫秒的 UTC 时间戳，供 observed_at 字段使用。
-std::string utc_now_iso8601() {
-    const auto now = std::chrono::system_clock::now();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        now.time_since_epoch()) %
-                    1000;
-    const std::time_t t = std::chrono::system_clock::to_time_t(now);
-    std::tm utc_tm{};
-    gmtime_r(&t, &utc_tm);
-
-    std::ostringstream oss;
-    oss << std::put_time(&utc_tm, "%Y-%m-%dT%H:%M:%S")
-        << '.' << std::setw(3) << std::setfill('0') << ms.count() << 'Z';
-    return oss.str();
-}
 
 // A/B 接口中的位置用米表示，四元数分量按 xyzw 排列。
 nlohmann::json kuka_pose_to_ros_json(const KukaPose &pose) {

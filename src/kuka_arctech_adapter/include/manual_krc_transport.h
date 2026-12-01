@@ -1,6 +1,9 @@
 #ifndef MANUAL_KRC_TRANSPORT_H
 #define MANUAL_KRC_TRANSPORT_H
 
+// 这个头文件定义了离线人工兜底传输层（ManualKrcTransport），
+// 负责将生成的 .src / .dat 与产物清单原子落盘到导出目录，供操作员手动导入示教器。
+
 #include <mutex>
 #include <string>
 #include <vector>

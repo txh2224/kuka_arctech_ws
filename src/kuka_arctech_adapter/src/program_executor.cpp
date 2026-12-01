@@ -1,3 +1,6 @@
+// 本文件实现 ProgramExecutor：编排只读测量查询分流、KRC 探活/部署/选程序/启动、
+// Manual 离线导出人工交接、逐步故障/焊缝许可握手/超时与取消停机收敛，并生成契约要求的 result_json。
+
 #include "program_executor.h"
 #include "result_json.h"
 
@@ -11,6 +14,7 @@
 
 namespace {
 
+// 根据当前步骤类型映射 Action Feedback 的阶段值（起收弧与过程量测量归入 WELDING，其余归入 RUNNING）
 ExecutionStage stage_for_step(const StepPayload &payload) {
     if (std::holds_alternative<ArcStartStep>(payload) ||
         std::holds_alternative<ArcStopStep>(payload) ||
@@ -106,6 +110,35 @@ ExecutionResult ProgramExecutor::execute(
         append_step_terminal(step, "CANCELED", ErrorCode::OK, cancel_msg);
         fill_remaining_steps(step_idx + 1, "SKIPPED", ErrorCode::OK, "因作业已停止而未执行。");
         return finalize_canceled(cancel_msg);
+    };
+
+    // 步骤发生故障/许可失败/超时后统一触发停机，若停机未确认则升级为 KA_STOP_FAILED 锁槽
+    auto fail_step_with_stop = [&](std::size_t step_idx,
+                                   ErrorCode err_code,
+                                   const std::string &err_msg,
+                                   const std::string &raw_ev,
+                                   const std::string &stop_ev_prefix,
+                                   const std::string &skip_msg,
+                                   const std::string &stop_fail_skip_msg,
+                                   bool mark_fault_state = false,
+                                   const std::string &fault_state_msg = "") {
+        const auto &step = job_ir.steps[step_idx];
+        const auto stop_res = stop_transport_once();
+        if (mark_fault_state) {
+            transport_->set_runtime_state("FAULT", "FAULT", fault_state_msg);
+        }
+        if (!stop_res.ok) {
+            const std::string combined_msg = err_msg + "；且后续停止失败：" + stop_res.message;
+            const std::string combined_ev =
+                stop_ev_prefix + "; stop_failed=" + stop_res.raw_evidence;
+            append_step_terminal(
+                step, "FAILED", ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
+            fill_remaining_steps(step_idx + 1, "SKIPPED", ErrorCode::OK, stop_fail_skip_msg);
+            return finalize_failed(ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
+        }
+        append_step_terminal(step, "FAILED", err_code, err_msg, raw_ev);
+        fill_remaining_steps(step_idx + 1, "SKIPPED", ErrorCode::OK, skip_msg);
+        return finalize_failed(err_code, err_msg, raw_ev);
     };
 
     if (!transport_) {
@@ -288,24 +321,17 @@ ExecutionResult ProgramExecutor::execute(
 
         // 检查底层故障
         if (const auto faults = transport_->read_faults(); !faults.empty()) {
-            const auto stop_res = stop_transport_once();
-            transport_->set_runtime_state("FAULT", "FAULT", faults.front().message);
             const std::string orig_msg = "检测到 KRC/ArcTech 故障：" + faults.front().message;
-            if (!stop_res.ok) {
-                const std::string combined_msg =
-                    orig_msg + "；且后续停止失败：" + stop_res.message;
-                const std::string combined_ev =
-                    faults.front().code + "; stop_failed=" + stop_res.raw_evidence;
-                append_step_terminal(
-                    step, "FAILED", ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-                fill_remaining_steps(
-                    i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤故障且停机失败而跳过。");
-                return finalize_failed(ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-            }
-            append_step_terminal(
-                step, "FAILED", ErrorCode::KA_ARCTECH_FAULT, orig_msg, faults.front().code);
-            fill_remaining_steps(i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤发生故障而跳过。");
-            return finalize_failed(ErrorCode::KA_ARCTECH_FAULT, orig_msg, faults.front().code);
+            return fail_step_with_stop(
+                i,
+                ErrorCode::KA_ARCTECH_FAULT,
+                orig_msg,
+                faults.front().code,
+                faults.front().code,
+                "因前序步骤发生故障而跳过。",
+                "因前序步骤故障且停机失败而跳过。",
+                true,
+                faults.front().message);
         }
 
         // 遇到起弧步骤时模拟/执行焊缝许可握手，并校验返回焊缝号与请求一致
@@ -323,22 +349,14 @@ ExecutionResult ProgramExecutor::execute(
                         ? seam_res.message
                         : ("焊缝许可返回编号不匹配：请求=" + std::to_string(job_ir.seam_id) +
                            "，授予=" + std::to_string(seam_res.granted_seam_id) + "。");
-                const auto stop_res = stop_transport_once();
-                if (!stop_res.ok) {
-                    const std::string combined_msg =
-                        seam_msg + "；且后续停止失败：" + stop_res.message;
-                    const std::string combined_ev =
-                        "seam_permission_denied; stop_failed=" + stop_res.raw_evidence;
-                    append_step_terminal(
-                        step, "FAILED", ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-                    fill_remaining_steps(
-                        i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤许可失败且停机失败而跳过。");
-                    return finalize_failed(ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-                }
-                append_step_terminal(step, "FAILED", seam_err, seam_msg);
-                fill_remaining_steps(
-                    i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤焊缝许可失败而跳过。");
-                return finalize_failed(seam_err, seam_msg);
+                return fail_step_with_stop(
+                    i,
+                    seam_err,
+                    seam_msg,
+                    "",
+                    "seam_permission_denied",
+                    "因前序步骤焊缝许可失败而跳过。",
+                    "因前序步骤许可失败且停机失败而跳过。");
             }
         }
 
@@ -381,26 +399,19 @@ ExecutionResult ProgramExecutor::execute(
             }
             const auto now = Clock::now();
             if (now >= step_deadline) {
-                const std::string timeout_evidence = "timeout_ms=" + std::to_string(step.timeout_ms);
+                const std::string timeout_evidence =
+                    "timeout_ms=" + std::to_string(step.timeout_ms);
                 const std::string timeout_msg =
-                    "步骤 " + step.instruction_id + " 执行超过 " + timeout_evidence + "ms，已触发停机。";
-                const auto stop_res = stop_transport_once();
-                if (!stop_res.ok) {
-                    const std::string combined_msg =
-                        timeout_msg + "；且后续停止失败：" + stop_res.message;
-                    const std::string combined_ev =
-                        timeout_evidence + "; stop_failed=" + stop_res.raw_evidence;
-                    append_step_terminal(
-                        step, "FAILED", ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-                    fill_remaining_steps(
-                        i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤超时且停机失败而跳过。");
-                    return finalize_failed(ErrorCode::KA_STOP_FAILED, combined_msg, combined_ev);
-                }
-                append_step_terminal(
-                    step, "FAILED", ErrorCode::KA_PROGRAM_TIMEOUT, timeout_msg, timeout_evidence);
-                fill_remaining_steps(
-                    i + 1, "SKIPPED", ErrorCode::OK, "因前序步骤执行超时而跳过。");
-                return finalize_failed(ErrorCode::KA_PROGRAM_TIMEOUT, timeout_msg, timeout_evidence);
+                    "步骤 " + step.instruction_id + " 执行超过 " +
+                    std::to_string(step.timeout_ms) + "ms，已触发停机。";
+                return fail_step_with_stop(
+                    i,
+                    ErrorCode::KA_PROGRAM_TIMEOUT,
+                    timeout_msg,
+                    timeout_evidence,
+                    timeout_evidence,
+                    "因前序步骤执行超时而跳过。",
+                    "因前序步骤超时且停机失败而跳过。");
             }
             if (now >= step_finish) {
                 break;

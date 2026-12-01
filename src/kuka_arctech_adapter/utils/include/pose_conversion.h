@@ -1,6 +1,8 @@
 #ifndef POSE_CONVERSION_H
 #define POSE_CONVERSION_H
 
+// 这个头文件提供 ROS 笛卡尔位姿（米 + xyzw 四元数）与 KUKA 位姿（毫米 + ZYX 欧拉角 A/B/C）的双向转换接口。
+
 #include <array>
 
 #include "job_ir.h"

@@ -1,6 +1,9 @@
 #ifndef UTILS_DEBUG_RECORDER_H
 #define UTILS_DEBUG_RECORDER_H
 
+// 这个头文件定义了旁路通信调试记录器（DebugRecorder），
+// 将节点收发的 Action Goal / Feedback / Result、停机请求及状态跳变异步落盘为 JSONL 审计日志。
+
 #include <filesystem>
 #include <memory>
 #include <string>

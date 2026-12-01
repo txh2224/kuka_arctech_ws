@@ -1,6 +1,9 @@
 #ifndef SIM_A_NODE_H
 #define SIM_A_NODE_H
 
+// 这个头文件定义了模拟 A 组任务编排器的测试客户端节点（SimANode），
+// 用于从本地 JSON 预设文件读取原子指令序列，并通过 Action 下发给 B 组 Adapter 联调验证。
+
 #include <memory>
 #include <string>
 

@@ -1,6 +1,9 @@
 #ifndef ADAPTER_NODE_H
 #define ADAPTER_NODE_H
 
+// 这个头文件定义了 KUKA ArcTech 后端适配器的 ROS 2 组件节点（AdapterNode）及单槽位活动任务记录类，
+// 对外暴露作业执行 Action、停机 Service 和状态广播 Topic，并串联整个编译执行流水线。
+
 #include "error_code.h"
 #include "job_validator.h"
 #include "krc_transport.h"
@@ -67,6 +70,12 @@ private:
 
     void accepted_callback(std::shared_ptr<ExecuteGoalHandle> goal_handle);
 
+    // 串联任务校验、语义映射、模板渲染、静态检查与控制器执行的扁平化流水线
+    ExecutionOutcome run_job_pipeline(
+        active_job &job,
+        const std::shared_ptr<ExecuteGoalHandle> &goal_handle,
+        ExecuteBackendJob::Result &result);
+
     // 创建被拒绝的结果JSON
     std::string make_rejected_result_json(
         const ExecuteBackendJob::Goal &goal,
@@ -108,7 +117,7 @@ private:
     StaticChecker static_checker_;//生成程序包静态检查与manifest生成器
     std::shared_ptr<IKrcTransport> transport_;//底层KRC通信抽象（支持mock/manual）
     ProgramExecutor program_executor_;//作业执行器
-    std::unique_ptr<utils::DebugRecorder> debug_recorder_;
+    std::unique_ptr<utils::DebugRecorder> debug_recorder_;//异步写入 debug/*.jsonl 的通信审计记录器
 
     //这里定义动作的Server指针
     rclcpp_action::Server<ExecuteBackendJob>::SharedPtr execute_action_;

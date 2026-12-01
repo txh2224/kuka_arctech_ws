@@ -1,13 +1,15 @@
+// 本文件实现 AdapterNode 节点：负责 ROS 2 Action / Service / Topic 通信收发、
+// 单槽位互斥与 KA_STOP_FAILED 锁槽保护，以及从原始 Goal 到 KRC 执行的全流程调度。
+
 #include "adapter_node.h"
 #include "debug_recorder.h"
 #include "error_code.h"
+#include "krl_utils.h"
 #include "manual_krc_transport.h"
 #include "mock_krc_transport.h"
 #include "result_json.h"
 #include "terminal_color.h"
 
-#include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <functional>
 #include <stdexcept>
@@ -36,10 +38,7 @@ std::shared_ptr<IKrcTransport> create_transport_from_param(rclcpp::Node &node) {
     const std::string manual_export_dir =
         node.declare_parameter<std::string>("manual_export_dir", "output");
 
-    std::string mode = raw_mode;
-    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
+    const std::string mode = utils::to_lower_ascii(raw_mode);
 
     // 目前仅支持 mock 和 manual 模式，verified 模式尚未接入现场真机接口
     if (mode == "mock") {
@@ -147,129 +146,7 @@ void AdapterNode::execute_job(
     result->backend_job_id = "b_" + goal->job_id;
     result->artifact_manifest_json = "{}";
 
-    //创建反馈回调函数，绑定当前任务的 Action Goal
-    const auto feedback_callback = make_feedback_callback(goal_handle);
-
-    ExecutionOutcome outcome = ExecutionOutcome::FAILED;
-    std::string error_message;
-    
-    //检查当前任务是否合法
-
-    publish_feedback(
-        *goal_handle,
-        static_cast<uint8_t>(ExecutionStage::VALIDATING),
-        0,
-        0.0f,
-        goal->instructions.empty() ? "" : goal->instructions.front().instruction_id,
-        "Validating job");
-
-    //解析
-    auto err = job_validator_.validate(*goal, error_message);
-
-    if (err != ErrorCode::OK) {
-        RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-        result->error_code = to_error_code_string(err);
-        result->message = error_message;
-        result->result_json = make_rejected_result_json(*goal, err, error_message);
-    } else {
-        //这里先把任务解析为IR
-        KukaArcTechJobIR job_ir;
-        err = semantic_mapper_.map(*goal, job_ir, error_message);
-        if (err != ErrorCode::OK) {
-            RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-            result->error_code = to_error_code_string(err);
-            result->message = error_message;
-            result->result_json = make_rejected_result_json(*goal, err, error_message);
-        } else {
-            //然后再检查IR是否合法
-            err = job_validator_.validate_ir(job_ir, error_message);
-            if (err != ErrorCode::OK) {
-                RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-                result->error_code = to_error_code_string(err);
-                result->message = error_message;
-                result->result_json = make_rejected_result_json(*goal, err, error_message);
-            } else if (is_read_only_query_job(job_ir)) {
-                // 沟槽的，你整个这玩意干嘛？
-                // 只读测量作业（如单条 WLD-024）直接走查询路径，不渲染也不部署 KRL 运动程序
-                const auto exec_res = program_executor_.execute(
-                    job_ir,
-                    job->stop_requested,
-                    feedback_callback,
-                    nullptr);
-                outcome = exec_res.outcome;
-                result->success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
-                result->error_code = to_error_code_string(exec_res.error_code);
-                result->message = exec_res.message;
-                result->backend_job_id = exec_res.backend_job_id;
-                result->artifact_manifest_json = exec_res.artifact_manifest_json;
-                result->result_json = exec_res.result_json;
-
-                RCLCPP_INFO(
-                    get_logger(),
-                    "%s只读查询任务结束: %s (success=%s, error_code=%s) %s%s",
-                    outcome_color(outcome),
-                    goal->job_id.c_str(),
-                    result->success ? "true" : "false",
-                    result->error_code.empty() ? "NONE" : result->error_code.c_str(),
-                    result->message.c_str(),
-                    terminal_color::kReset);
-
-            } else {
-                // 通过黄金模板生成 .src/.dat 并做静态校验和 manifest 生成
-                publish_feedback(
-                    *goal_handle,
-                    static_cast<uint8_t>(ExecutionStage::COMPILING),
-                    0,
-                    0.1f,
-                    job_ir.steps.empty() ? "" : job_ir.steps.front().instruction_id,
-                    "Rendering KRL template and running static checks");
-
-                ProgramPackage pkg;
-                err = template_engine_.render(job_ir, pkg, error_message);
-                if (err != ErrorCode::OK) {
-                    RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-                    result->error_code = to_error_code_string(err);
-                    result->message = error_message;
-                    result->result_json = make_rejected_result_json(*goal, err, error_message);
-                } else {
-                    const std::string mode = transport_ ? transport_->mode_name() : "MOCK";
-                    err = static_checker_.check_and_build_manifest(
-                        job_ir, mode, pkg, error_message);
-                    if (err != ErrorCode::OK) {
-                        RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-                        result->error_code = to_error_code_string(err);
-                        result->message = error_message;
-                        result->result_json = make_rejected_result_json(*goal, err, error_message);
-                    } else {
-                        //通过KRC Transport执行作业并收集逐步结果
-                        const auto exec_res = program_executor_.execute(
-                            job_ir,
-                            job->stop_requested,
-                            feedback_callback,
-                            &pkg);
-                        outcome = exec_res.outcome;
-                        result->success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
-                        result->error_code = to_error_code_string(exec_res.error_code);
-                        result->message = exec_res.message;
-                        result->backend_job_id = exec_res.backend_job_id;
-                        result->artifact_manifest_json = exec_res.artifact_manifest_json;
-                        result->result_json = exec_res.result_json;
-
-                        RCLCPP_INFO(
-                            get_logger(),
-                            "%s任务结束: %s (success=%s, error_code=%s) %s%s",
-                            outcome_color(outcome),
-                            goal->job_id.c_str(),
-                            result->success ? "true" : "false",
-                            result->error_code.empty() ? "NONE" : result->error_code.c_str(),
-                            result->message.c_str(),
-                            terminal_color::kReset);
-
-                    }
-                }
-            }
-        }
-    }
+    const ExecutionOutcome outcome = run_job_pipeline(*job, goal_handle, *result);
 
     // 在锁内原子提交终态标志；若停机未确认（KA_STOP_FAILED），保留任务槽禁止接新单，直到再次停机确认。
     const bool stop_unconfirmed =
@@ -289,6 +166,116 @@ void AdapterNode::execute_job(
     }
 
     finish_action(*goal_handle, result, outcome);
+}
+
+// 按顺序执行 Goal 校验 -> IR 映射 -> IR 校验 ->（只读分流 / 模板渲染 + 静态检查）-> 控制器执行，
+// 任一前置环节失败即通过卫语句提前收敛为 FAILED，避免多层 if/else 嵌套。
+ExecutionOutcome AdapterNode::run_job_pipeline(
+    active_job &job,
+    const std::shared_ptr<ExecuteGoalHandle> &goal_handle,
+    ExecuteBackendJob::Result &result) {
+    const auto goal = goal_handle->get_goal();
+
+    //创建反馈回调函数，绑定当前任务的 Action Goal
+    const auto feedback_callback = make_feedback_callback(goal_handle);
+
+    std::string error_message;
+    auto reject_job = [&](ErrorCode err) {
+        RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
+        result.error_code = to_error_code_string(err);
+        result.message = error_message;
+        result.result_json = make_rejected_result_json(*goal, err, error_message);
+        return ExecutionOutcome::FAILED;
+    };
+
+    auto apply_execution_result = [&](const ExecutionResult &exec_res, const char *summary_label) {
+        result.success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
+        result.error_code = to_error_code_string(exec_res.error_code);
+        result.message = exec_res.message;
+        result.backend_job_id = exec_res.backend_job_id;
+        result.artifact_manifest_json = exec_res.artifact_manifest_json;
+        result.result_json = exec_res.result_json;
+
+        RCLCPP_INFO(
+            get_logger(),
+            "%s%s: %s (success=%s, error_code=%s) %s%s",
+            outcome_color(exec_res.outcome),
+            summary_label,
+            goal->job_id.c_str(),
+            result.success ? "true" : "false",
+            result.error_code.empty() ? "NONE" : result.error_code.c_str(),
+            result.message.c_str(),
+            terminal_color::kReset);
+        return exec_res.outcome;
+    };
+
+    //检查当前任务是否合法
+    publish_feedback(
+        *goal_handle,
+        static_cast<uint8_t>(ExecutionStage::VALIDATING),
+        0,
+        0.0f,
+        goal->instructions.empty() ? "" : goal->instructions.front().instruction_id,
+        "Validating job");
+
+    //解析
+    if (const auto err = job_validator_.validate(*goal, error_message); err != ErrorCode::OK) {
+        return reject_job(err);
+    }
+
+    //这里先把任务解析为IR
+    KukaArcTechJobIR job_ir;
+    if (const auto err = semantic_mapper_.map(*goal, job_ir, error_message);
+        err != ErrorCode::OK) {
+        return reject_job(err);
+    }
+
+    //然后再检查IR是否合法
+    if (const auto err = job_validator_.validate_ir(job_ir, error_message);
+        err != ErrorCode::OK) {
+        return reject_job(err);
+    }
+
+    if (is_read_only_query_job(job_ir)) {
+        // 沟槽的，你整个这玩意干嘛？
+        // 只读测量作业（如单条 WLD-024）直接走查询路径，不渲染也不部署 KRL 运动程序
+        const auto exec_res = program_executor_.execute(
+            job_ir,
+            job.stop_requested,
+            feedback_callback,
+            nullptr);
+        return apply_execution_result(exec_res, "只读查询任务结束");
+    }
+
+    // 通过黄金模板生成 .src/.dat 并做静态校验和 manifest 生成
+    publish_feedback(
+        *goal_handle,
+        static_cast<uint8_t>(ExecutionStage::COMPILING),
+        0,
+        0.1f,
+        job_ir.steps.empty() ? "" : job_ir.steps.front().instruction_id,
+        "Rendering KRL template and running static checks");
+
+    ProgramPackage pkg;
+    if (const auto err = template_engine_.render(job_ir, pkg, error_message);
+        err != ErrorCode::OK) {
+        return reject_job(err);
+    }
+
+    const std::string mode = transport_ ? transport_->mode_name() : "MOCK";
+    if (const auto err =
+            static_checker_.check_and_build_manifest(job_ir, mode, pkg, error_message);
+        err != ErrorCode::OK) {
+        return reject_job(err);
+    }
+
+    //通过KRC Transport执行作业并收集逐步结果
+    const auto exec_res = program_executor_.execute(
+        job_ir,
+        job.stop_requested,
+        feedback_callback,
+        &pkg);
+    return apply_execution_result(exec_res, "任务结束");
 }
 
 std::string AdapterNode::make_rejected_result_json(

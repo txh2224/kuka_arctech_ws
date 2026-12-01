@@ -1,14 +1,15 @@
+// 本文件实现 DebugRecorder：通过有界队列与独立后台写盘线程异步记录 ROS 2 通信事件（debug/*.jsonl），
+// 并对高频 BackendStatus 消息做去重采样，避免磁盘 I/O 阻塞业务执行线程。
+
 #include "debug_recorder.h"
+#include "time_utils.h"
 
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
-#include <ctime>
 #include <fstream>
-#include <iomanip>
 #include <mutex>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -53,20 +54,6 @@ std::filesystem::path make_record_path(
     const auto id = next_id.fetch_add(1, std::memory_order_relaxed);
     return root / (file_prefix + "-" + std::to_string(time_id) + "-" +
                    std::to_string(getpid()) + "-" + std::to_string(id) + ".jsonl");
-}
-
-std::string format_timestamp(Clock::time_point timestamp) {
-    const auto seconds = std::chrono::floor<std::chrono::seconds>(timestamp);
-    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
-        timestamp - seconds).count();
-    const auto time = Clock::to_time_t(seconds);
-    std::tm utc{};
-    gmtime_r(&time, &utc);
-
-    std::ostringstream formatted;
-    formatted << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S")
-              << '.' << std::setfill('0') << std::setw(3) << millis << 'Z';
-    return formatted.str();
 }
 
 Json action_identity(
@@ -184,7 +171,7 @@ private:
 
     void write_event(PendingEvent &event) noexcept {
         try {
-            event.fields["timestamp"] = format_timestamp(event.timestamp);
+            event.fields["timestamp"] = format_utc_iso8601(event.timestamp);
             event.fields["node"] = node_;
             event.fields["event"] = event.name;
             // ROS 的 JSON 字段仍是字符串，方便同时追查有效和无效输入。

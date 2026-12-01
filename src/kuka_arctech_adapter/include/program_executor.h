@@ -1,6 +1,9 @@
 #ifndef PROGRAM_EXECUTOR_H
 #define PROGRAM_EXECUTOR_H
 
+// 这个头文件定义了作业执行阶段枚举、执行结果结构与作业执行编排器（ProgramExecutor），
+// 负责驱动底层 IKrcTransport 完成部署、启停、焊缝许可握手与逐步结果汇总。
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
