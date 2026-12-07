@@ -92,6 +92,25 @@ ErrorCode JobValidator::validate_pose(
 ErrorCode JobValidator::validate_step(
     const MoveJointStep &step,
     std::string &error_message) const {
+    if (config_.expected_joint_count == 0 ||
+        config_.expected_joint_count > utils::kMaxKrlE6AxisSlots) {
+        error_message = "validator.json 中 expected_joint_count 配置非法（KUKA E6AXIS 仅支持 1~12）。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    if (step.joint_names.size() != config_.expected_joint_count) {
+        error_message = "move_joint 的 joint_names 数量（" +
+                        std::to_string(step.joint_names.size()) +
+                        "）与配置期望值（" +
+                        std::to_string(config_.expected_joint_count) + "）不一致。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    if (step.target_rad.size() != config_.expected_joint_count) {
+        error_message = "move_joint 的 target_rad 数量（" +
+                        std::to_string(step.target_rad.size()) +
+                        "）与配置期望值（" +
+                        std::to_string(config_.expected_joint_count) + "）不一致。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
     for (std::size_t i = 0; i < step.joint_names.size(); ++i) {
         if (step.joint_names[i].empty()) {
             error_message = "move_joint 第 " + std::to_string(i) + " 个关节名不能为空。";
@@ -107,8 +126,8 @@ ErrorCode JobValidator::validate_step(
             return ErrorCode::KA_JOB_INVALID;
         }
     }
-    std::array<double, 6> axis_deg{};
-    if (!utils::resolve_krl_joint_axes_deg(step.joint_names, step.target_rad, axis_deg, error_message)) {
+    utils::KrlE6AxisDeg axis_deg{};
+    if (!utils::resolve_krl_e6axis_deg(step, axis_deg, error_message)) {
         return ErrorCode::KA_JOB_INVALID;
     }
     if (!std::isfinite(step.max_velocity_rad_s) || step.max_velocity_rad_s <= 0.0 ||
@@ -147,16 +166,23 @@ ErrorCode JobValidator::validate_step(
 ErrorCode JobValidator::validate_step(
     const FollowPathStep &step,
     std::string &error_message) const {
+    if (config_.min_weld_path_points == 0 ||
+        config_.min_weld_path_points > config_.max_weld_path_points) {
+        error_message = "validator.json 中 min_weld_path_points / max_weld_path_points 配置非法。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
     if (step.waypoints.empty()) {
         error_message = "缺少焊接路径点（follow_path.waypoints 为空）。";
         return ErrorCode::KA_JOB_INVALID;
     }
-    if (step.waypoints.size() < 2) {
-        error_message = "焊接路径至少需要包含起点和终点（至少 2 个点）。";
+    if (step.waypoints.size() < config_.min_weld_path_points) {
+        error_message = "焊接路径点数少于配置下限（至少 " +
+                        std::to_string(config_.min_weld_path_points) + " 个点）。";
         return ErrorCode::KA_JOB_INVALID;
     }
     if (step.waypoints.size() > config_.max_weld_path_points) {
-        error_message = "焊接路径点数超出 V1 配置上限。";
+        error_message = "焊接路径点数超出配置上限（最多 " +
+                        std::to_string(config_.max_weld_path_points) + " 个点）。";
         return ErrorCode::KA_JOB_INVALID;
     }
     if (!std::isfinite(step.speed_m_s) || step.speed_m_s <= 0.0 ||
@@ -470,14 +496,16 @@ bool load_validator_config(
     }
 
     try {
-        nlohmann::json j;
-        ifs >> j;
+        // 开启 ignore_comments=true，同时兼容 _comment_* 字段与 // 注释
+        nlohmann::json j = nlohmann::json::parse(ifs, nullptr, true, true);
 
         read_optional_size(j, "max_program_name_length", config.max_program_name_length);
         read_optional_int(j, "max_tool_id", config.max_tool_id);
         read_optional_int(j, "max_base_id", config.max_base_id);
         read_optional_uint32(j, "max_seam_id", config.max_seam_id);
+        read_optional_size(j, "min_weld_path_points", config.min_weld_path_points);
         read_optional_size(j, "max_weld_path_points", config.max_weld_path_points);
+        read_optional_size(j, "expected_joint_count", config.expected_joint_count);
 
         read_optional_double(j, "max_ptp_speed_percent", config.max_ptp_speed_percent);
         read_optional_double(j, "max_joint_velocity_rad_s", config.max_joint_velocity_rad_s);

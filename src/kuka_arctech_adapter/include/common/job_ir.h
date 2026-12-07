@@ -21,16 +21,17 @@ struct KukaPose {
     double c{std::numeric_limits<double>::quiet_NaN()};
 };
 
+// SemanticMapper 按 mapper.json 解析出的关节名到 KUKA E6AXIS 轴名绑定快照
+struct JointAxisBinding {
+    std::string joint_name;
+    std::string krl_axis;
+};
+
 //instruction_id为 ROB-010 代表关节运动，需要关节名和目标角度，速度和加速度
 struct MoveJointStep {
-    std::array<std::string, 6> joint_names;
-    std::array<double, 6> target_rad{
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::quiet_NaN()};
+    std::vector<std::string> joint_names;
+    std::vector<double> target_rad;
+    std::vector<JointAxisBinding> resolved_axes;
     double max_velocity_rad_s{-1.0};
     double max_acceleration_rad_s2{-1.0};
 };

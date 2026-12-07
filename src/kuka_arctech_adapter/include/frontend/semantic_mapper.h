@@ -26,6 +26,16 @@ struct MapperConfig {
     std::unordered_map<std::string, std::string> recipe_wdat_map{
         {"WELD_PROGRAM_01", "WDAT_DEMO_01"},
         {"WELD_PROGRAM_02", "WDAT_DEMO_02"}};
+    // 外部关节名（内部统一转小写键匹配）到 KUKA E6AXIS 轴名（A1~A6 / E1~E6）的映射表
+    std::unordered_map<std::string, std::string> joint_axis_map{
+        {"a1", "A1"},      {"a2", "A2"},      {"a3", "A3"},
+        {"a4", "A4"},      {"a5", "A5"},      {"a6", "A6"},
+        {"j1", "A1"},      {"j2", "A2"},      {"j3", "A3"},
+        {"j4", "A4"},      {"j5", "A5"},      {"j6", "A6"},
+        {"joint_1", "A1"}, {"joint_2", "A2"}, {"joint_3", "A3"},
+        {"joint_4", "A4"}, {"joint_5", "A5"}, {"joint_6", "A6"},
+        {"joint1", "A1"},  {"joint2", "A2"},  {"joint3", "A3"},
+        {"joint4", "A4"},  {"joint5", "A5"},  {"joint6", "A6"}};
 };
 
 //语义映射器，负责将Goal中的原始数据打包为IR结构体

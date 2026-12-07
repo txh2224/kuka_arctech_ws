@@ -135,9 +135,8 @@ bool render_step_krl(
     const MoveJointStep &payload,
     StepRenderContext &ctx,
     std::string &error_message) {
-    std::array<double, 6> axis_deg{};
-    if (!utils::resolve_krl_joint_axes_deg(
-            payload.joint_names, payload.target_rad, axis_deg, error_message)) {
+    utils::KrlE6AxisDeg axis_deg{};
+    if (!utils::resolve_krl_e6axis_deg(payload, axis_deg, error_message)) {
         return false;
     }
     ++ctx.pt_idx;
@@ -150,13 +149,18 @@ bool render_step_krl(
         std::clamp((payload.max_acceleration_rad_s2 / 10.0) * 100.0, 1.0, 100.0);
 
     ctx.dat_body << "DECL E6AXIS X" << j_name << "={"
-                 << "A1 " << utils::format_fixed(axis_deg[0])
-                 << ",A2 " << utils::format_fixed(axis_deg[1])
-                 << ",A3 " << utils::format_fixed(axis_deg[2])
-                 << ",A4 " << utils::format_fixed(axis_deg[3])
-                 << ",A5 " << utils::format_fixed(axis_deg[4])
-                 << ",A6 " << utils::format_fixed(axis_deg[5])
-                 << ",E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}\n";
+                 << "A1 " << utils::format_fixed(axis_deg.a[0])
+                 << ",A2 " << utils::format_fixed(axis_deg.a[1])
+                 << ",A3 " << utils::format_fixed(axis_deg.a[2])
+                 << ",A4 " << utils::format_fixed(axis_deg.a[3])
+                 << ",A5 " << utils::format_fixed(axis_deg.a[4])
+                 << ",A6 " << utils::format_fixed(axis_deg.a[5]);
+    for (std::size_t e_idx = 0; e_idx < utils::kKrlExternalAxisCount; ++e_idx) {
+        ctx.dat_body << ",E" << (e_idx + 1) << " "
+                     << (axis_deg.e_filled[e_idx] ? utils::format_fixed(axis_deg.e[e_idx])
+                                                  : std::string("0.0"));
+    }
+    ctx.dat_body << "}\n";
     ctx.dat_body << "DECL FDAT F" << j_name << "={TOOL_NO " << ctx.tool_no
                  << ",BASE_NO " << ctx.base_no
                  << ",IPO_FRAME #BASE,POINT2[] \" \"}\n";

@@ -9,7 +9,21 @@
 #include <string>
 #include <string_view>
 
+#include "common/job_ir.h"
+
 namespace utils {
+
+constexpr std::size_t kKrlBaseAxisCount = 6;
+constexpr std::size_t kKrlExternalAxisCount = 6;
+constexpr std::size_t kMaxKrlE6AxisSlots = kKrlBaseAxisCount + kKrlExternalAxisCount;
+
+// KUKA E6AXIS 关节角（单位：deg），A1~A6 为本体 6 轴，E1~E6 为外部附加轴
+struct KrlE6AxisDeg {
+    std::array<double, kKrlBaseAxisCount> a{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<double, kKrlExternalAxisCount> e{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<bool, kKrlBaseAxisCount> a_filled{false, false, false, false, false, false};
+    std::array<bool, kKrlExternalAxisCount> e_filled{false, false, false, false, false, false};
+};
 
 // KRL 标识符/程序名合法性校验失败原因细分（便于校验器输出具体报错提示）
 enum class KrlNameError {
@@ -43,8 +57,20 @@ std::string to_crlf(std::string_view text);
 std::string format_fixed(double value, int precision = 3);
 std::string format_krl_real(double value);
 
-// 解析关节名对应的 KUKA A1~A6 轴槽位（0~5），支持 A1..A6 / J1..J6 / joint_1..joint_6 / joint1..joint6；非法返回 -1。
+// 解析规范 KUKA E6AXIS 目标轴名：A1~A6 返回槽位 0~5，E1~E6 返回槽位 6~11，其余返回 -1。
+int parse_canonical_krl_axis_slot(std::string_view krl_axis);
+
+// 将 E6AXIS 槽位编号（0~11）还原为规范轴名（A1~A6 / E1~E6）。
+std::string krl_axis_slot_name(int slot);
+
+// 解析关节名对应的默认 KUKA A1~A6 轴槽位（0~5），支持 A1..A6 / J1..J6 / joint_1..joint_6 / joint1..joint6；非法返回 -1。
 int parse_krl_joint_axis_index(std::string_view joint_name);
+
+// 将 MoveJointStep 中的关节角（rad）按 mapper.json 绑定（或直构 IR 时的默认轴名规则）解析为 KUKA E6AXIS（deg）。
+bool resolve_krl_e6axis_deg(
+    const MoveJointStep &step,
+    KrlE6AxisDeg &out_axis_deg,
+    std::string &error_message);
 
 // 将 6 轴关节名与弧度目标角按 KUKA A1~A6 顺序重排并转换为角度（deg），同时拦截未知或重复关节名。
 bool resolve_krl_joint_axes_deg(

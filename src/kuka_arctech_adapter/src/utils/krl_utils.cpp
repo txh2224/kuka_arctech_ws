@@ -128,6 +128,28 @@ std::string format_krl_real(double value) {
     return s;
 }
 
+int parse_canonical_krl_axis_slot(std::string_view krl_axis) {
+    const std::string name = to_lower_ascii(krl_axis);
+    if (name.size() == 2 && name[0] == 'a' && name[1] >= '1' && name[1] <= '6') {
+        return name[1] - '1';
+    }
+    if (name.size() == 2 && name[0] == 'e' && name[1] >= '1' && name[1] <= '6') {
+        return static_cast<int>(kKrlBaseAxisCount) + (name[1] - '1');
+    }
+    return -1;
+}
+
+std::string krl_axis_slot_name(int slot) {
+    if (slot >= 0 && slot < static_cast<int>(kKrlBaseAxisCount)) {
+        return "A" + std::to_string(slot + 1);
+    }
+    if (slot >= static_cast<int>(kKrlBaseAxisCount) &&
+        slot < static_cast<int>(kMaxKrlE6AxisSlots)) {
+        return "E" + std::to_string(slot - static_cast<int>(kKrlBaseAxisCount) + 1);
+    }
+    return "UNKNOWN";
+}
+
 int parse_krl_joint_axis_index(std::string_view joint_name) {
     const std::string name = to_lower_ascii(joint_name);
     if (name.size() == 2 && (name[0] == 'a' || name[0] == 'j') &&
@@ -145,27 +167,99 @@ int parse_krl_joint_axis_index(std::string_view joint_name) {
     return -1;
 }
 
+namespace {
+
+int parse_default_krl_axis_slot(std::string_view joint_name) {
+    const int canonical_slot = parse_canonical_krl_axis_slot(joint_name);
+    if (canonical_slot >= 0) {
+        return canonical_slot;
+    }
+    return parse_krl_joint_axis_index(joint_name);
+}
+
+}  // namespace
+
+bool resolve_krl_e6axis_deg(
+    const MoveJointStep &step,
+    KrlE6AxisDeg &out_axis_deg,
+    std::string &error_message) {
+    out_axis_deg = KrlE6AxisDeg{};
+    if (step.joint_names.empty()) {
+        error_message = "move_joint 的 joint_names 不能为空。";
+        return false;
+    }
+    if (step.joint_names.size() != step.target_rad.size()) {
+        error_message = "move_joint 的 joint_names 与 target_rad 数量不一致。";
+        return false;
+    }
+    if (step.joint_names.size() > kMaxKrlE6AxisSlots) {
+        error_message = "move_joint 关节数量超出 KUKA E6AXIS 上限（12 轴：A1~A6 + E1~E6）。";
+        return false;
+    }
+
+    bool use_resolved_bindings = (step.resolved_axes.size() == step.joint_names.size());
+    if (use_resolved_bindings) {
+        for (std::size_t idx = 0; idx < step.joint_names.size(); ++idx) {
+            if (step.resolved_axes[idx].joint_name != step.joint_names[idx]) {
+                use_resolved_bindings = false;
+                break;
+            }
+        }
+    }
+
+    std::array<bool, kMaxKrlE6AxisSlots> filled{};
+    filled.fill(false);
+    for (std::size_t idx = 0; idx < step.joint_names.size(); ++idx) {
+        const int slot = use_resolved_bindings
+                             ? parse_canonical_krl_axis_slot(step.resolved_axes[idx].krl_axis)
+                             : parse_default_krl_axis_slot(step.joint_names[idx]);
+        if (slot < 0 || slot >= static_cast<int>(kMaxKrlE6AxisSlots)) {
+            error_message = "无法将关节名 '" + step.joint_names[idx] +
+                            "' 映射到 KUKA E6AXIS（支持在 mapper.json 的 joint_axis_map 中配置 A1~A6 / E1~E6）。";
+            return false;
+        }
+        const auto slot_idx = static_cast<std::size_t>(slot);
+        if (filled[slot_idx]) {
+            error_message = "joint_names 中存在重复映射到 " + krl_axis_slot_name(slot) + " 的关节名。";
+            return false;
+        }
+        filled[slot_idx] = true;
+        const double deg = step.target_rad[idx] * kRadToDeg;
+        if (slot_idx < kKrlBaseAxisCount) {
+            out_axis_deg.a[slot_idx] = deg;
+            out_axis_deg.a_filled[slot_idx] = true;
+        } else {
+            const std::size_t ext_idx = slot_idx - kKrlBaseAxisCount;
+            out_axis_deg.e[ext_idx] = deg;
+            out_axis_deg.e_filled[ext_idx] = true;
+        }
+    }
+
+    if (step.joint_names.size() >= kKrlBaseAxisCount) {
+        for (std::size_t a_idx = 0; a_idx < kKrlBaseAxisCount; ++a_idx) {
+            if (!out_axis_deg.a_filled[a_idx]) {
+                error_message = "关节数 >= 6 时必须完整覆盖本体 6 轴，当前缺少 A" +
+                                std::to_string(a_idx + 1) + "。";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool resolve_krl_joint_axes_deg(
     const std::array<std::string, 6> &joint_names,
     const std::array<double, 6> &target_rad,
     std::array<double, 6> &out_axis_deg,
     std::string &error_message) {
-    std::array<bool, 6> filled{false, false, false, false, false, false};
-    for (std::size_t idx = 0; idx < joint_names.size(); ++idx) {
-        const int axis_slot = parse_krl_joint_axis_index(joint_names[idx]);
-        if (axis_slot < 0 || axis_slot >= 6) {
-            error_message = "无法将关节名 '" + joint_names[idx] +
-                            "' 映射到 KUKA A1~A6（支持 A1..A6 / joint_1..joint_6 / j1..j6）。";
-            return false;
-        }
-        if (filled[static_cast<std::size_t>(axis_slot)]) {
-            error_message =
-                "joint_names 中存在重复映射到 A" + std::to_string(axis_slot + 1) + " 的关节名。";
-            return false;
-        }
-        filled[static_cast<std::size_t>(axis_slot)] = true;
-        out_axis_deg[static_cast<std::size_t>(axis_slot)] = target_rad[idx] * kRadToDeg;
+    MoveJointStep step;
+    step.joint_names.assign(joint_names.begin(), joint_names.end());
+    step.target_rad.assign(target_rad.begin(), target_rad.end());
+    KrlE6AxisDeg resolved{};
+    if (!resolve_krl_e6axis_deg(step, resolved, error_message)) {
+        return false;
     }
+    out_axis_deg = resolved.a;
     return true;
 }
 

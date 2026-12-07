@@ -129,6 +129,25 @@ std::string validator_config_path() {
     return std::string(KUKA_TEST_SOURCE_DIR) + "/config/validator.json";
 }
 
+std::string mapper_config_path() {
+    return std::string(KUKA_TEST_SOURCE_DIR) + "/config/mapper.json";
+}
+
+AtomicInst make_follow_path_inst(
+    const std::string &waypoints_json,
+    const std::string &inst_id = "inst_fp1",
+    double speed_m_s = 0.01) {
+    AtomicInst inst;
+    inst.instruction_id = "ROB-015";
+    inst.instance_id = inst_id;
+    inst.capability_id = "robot.motion.follow_path";
+    inst.object_json = R"({"tool_id":"welding_torch_01","frame_id":"base"})";
+    inst.parameter_json =
+        std::string(R"({"waypoints":)") + waypoints_json +
+        R"(,"speed_m_s":)" + std::to_string(speed_m_s) + "}";
+    return inst;
+}
+
 }  // namespace
 
 // KA-T01: 合法单步与只读查询路径 + 约束 settle_duration_ms 透传
@@ -1310,4 +1329,119 @@ TEST(KukaArcTechAdapterTest, AdapterNodeRelativeNamespaceSupport) {
     const auto wrapped = res_future.get();
     EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::SUCCEEDED);
     EXPECT_TRUE(wrapped.result->success);
+}
+
+// A2B-4 #1/#2：validator.json 最小路径点数/期望关节数、mapper.json 关节轴名映射及 JSON 注释支持单测
+TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() /
+        ("kuka_a2b4_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(tmp_dir);
+    struct TempDirCleanup {
+        fs::path dir;
+        ~TempDirCleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    // 1. 默认 config/validator.json（min_weld_path_points=2, expected_joint_count=6）与 config/mapper.json（带 _comment_*）加载校验
+    SemanticMapper default_mapper(mapper_config_path());
+    JobValidator default_validator(validator_config_path());
+    std::string err_msg;
+
+    const std::string one_wp_json =
+        R"([{"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])";
+    const std::string two_wp_json =
+        R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+        R"({"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])";
+
+    auto one_pt_goal = make_goal("a2b4_one_pt", true);
+    one_pt_goal.instructions.push_back(make_follow_path_inst(one_wp_json));
+    KukaArcTechJobIR ir;
+    ASSERT_EQ(default_mapper.map(one_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+    auto two_pt_goal = make_goal("a2b4_two_pt", true);
+    two_pt_goal.instructions.push_back(make_follow_path_inst(two_wp_json));
+    ASSERT_EQ(default_mapper.map(two_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
+
+    // 2. 带 // 与 /* */ 注释以及 _comment_* 字段的自定义 JSON：
+    //    min_weld_path_points=1，expected_joint_count=7（6 本体轴 + 1 外部变位机轴 E1），自定义 URDF 关节名
+    const fs::path commented_mapper_path = tmp_dir / "commented_mapper.json";
+    {
+        std::ofstream ofs(commented_mapper_path, std::ios::trunc);
+        ofs << R"({
+            // 自定义业务关节名到 KUKA E6AXIS 的映射（含外部变位机轴 E1）
+            "_comment_joints": "仅开放自定义轴名，屏蔽默认 joint_1",
+            "tool_id_map": {"_comment": "焊枪映射", "welding_torch_01": 1},
+            "frame_id_map": {"base": 0},
+            "joint_axis_map": {
+                "_comment_inner": "6 本体轴 + E1",
+                "kr8_axis_1": "A1",
+                "kr8_axis_2": "A2",
+                "kr8_axis_3": "A3",
+                "kr8_axis_4": "A4",
+                "kr8_axis_5": "A5",
+                "kr8_axis_6": "A6",
+                "pos_table_1": "e1"
+            }
+        })";
+    }
+    const fs::path commented_validator_path = tmp_dir / "commented_validator.json";
+    {
+        std::ofstream ofs(commented_validator_path, std::ios::trunc);
+        ofs << R"({
+            /* 允许单终点 follow_path 并启用 7 轴关节运动校验 */
+            "_comment_limits": "测试 JSONC 注释与动态边界",
+            "min_weld_path_points": 1,
+            "max_weld_path_points": 50,
+            "expected_joint_count": 7
+        })";
+    }
+
+    SemanticMapper custom_mapper(commented_mapper_path.string());
+    JobValidator custom_validator(commented_validator_path.string());
+    TemplateEngine engine(templates_root_path());
+
+    // min_weld_path_points=1 时单点 ROB-015 放行，0 点依旧被拦截
+    ASSERT_EQ(custom_mapper.map(one_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
+
+    auto zero_pt_goal = make_goal("a2b4_zero_pt", true);
+    zero_pt_goal.instructions.push_back(make_follow_path_inst("[]"));
+    ASSERT_EQ(custom_mapper.map(zero_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+    // 自定义 joint_axis_map 已覆盖默认表，旧名 joint_1 应在映射阶段直接拦截
+    auto unmapped_joint_goal = make_goal("a2b4_unmapped", true);
+    unmapped_joint_goal.instructions.push_back(make_joint_inst("inst_old_names"));
+    EXPECT_EQ(custom_mapper.map(unmapped_joint_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+    // 6 轴合法新名在 expected_joint_count=7 下应被 JobValidator 拦截
+    auto six_joint_goal = make_goal("a2b4_six_joints", true);
+    six_joint_goal.instructions.push_back(make_joint_inst(
+        "inst_j6",
+        R"(["kr8_axis_1","kr8_axis_2","kr8_axis_3","kr8_axis_4","kr8_axis_5","kr8_axis_6"])",
+        R"([0.0, -0.5, 1.0, 0.0, 0.5, 0.0])"));
+    ASSERT_EQ(custom_mapper.map(six_joint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+    // 7 轴合法新名（含外部轴 pos_table_1 -> E1 = 1.0 rad ≈ 57.296 deg）应打通映射、校验与 KRL 渲染
+    auto seven_joint_goal = make_goal("a2b4_seven_joints", true);
+    seven_joint_goal.instructions.push_back(make_joint_inst(
+        "inst_j7",
+        R"(["pos_table_1","kr8_axis_6","kr8_axis_5","kr8_axis_4","kr8_axis_3","kr8_axis_2","kr8_axis_1"])",
+        R"([1.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.25])"));
+    ASSERT_EQ(custom_mapper.map(seven_joint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    ASSERT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
+
+    ProgramPackage pkg;
+    ASSERT_EQ(engine.render(ir, pkg, err_msg), ErrorCode::OK) << err_msg;
+    EXPECT_NE(pkg.dat_content.find("A1 14.324"), std::string::npos) << pkg.dat_content;
+    EXPECT_NE(pkg.dat_content.find("A6 -28.648"), std::string::npos) << pkg.dat_content;
+    EXPECT_NE(pkg.dat_content.find(",E1 57.296,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"), std::string::npos)
+        << pkg.dat_content;
 }

@@ -140,7 +140,7 @@ bool load_weld_recipes_config(
 
     nlohmann::json doc;
     try {
-        doc = nlohmann::json::parse(raw_oss.str());
+        doc = nlohmann::json::parse(raw_oss.str(), nullptr, true, true);
     } catch (const std::exception &e) {
         error_message = std::string("解析 weld_recipes.json 失败: ") + e.what();
         return false;
@@ -152,6 +152,9 @@ bool load_weld_recipes_config(
 
     out = WeldRecipesConfig{};
     for (const auto &[name, entry] : doc.at("recipes").items()) {
+        if (name.rfind("_comment", 0) == 0) {
+            continue;
+        }
         if (!entry.is_object() || !entry.contains("as_wdat") || !entry.contains("aw_wdat") ||
             !entry.contains("ac_wdat") || !entry.contains("wv_wdat")) {
             error_message =
@@ -175,6 +178,9 @@ bool load_weld_recipes_config(
             return false;
         }
         for (const auto &[name, entry] : doc.at("start_profile_overrides").items()) {
+            if (name.rfind("_comment", 0) == 0) {
+                continue;
+            }
             AsAwParams p;
             if (!parse_as_aw_params(entry, "start_profile_overrides." + name, p, error_message)) {
                 return false;
@@ -189,6 +195,9 @@ bool load_weld_recipes_config(
             return false;
         }
         for (const auto &[name, entry] : doc.at("crater_profile_overrides").items()) {
+            if (name.rfind("_comment", 0) == 0) {
+                continue;
+            }
             AcParams p;
             if (!parse_ac_params(entry, "crater_profile_overrides." + name, p, error_message)) {
                 return false;

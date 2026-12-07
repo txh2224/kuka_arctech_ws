@@ -2,9 +2,11 @@
 // 完成坐标系/焊枪/配方名称映射与单位换算（米/四元数 -> 毫米/欧拉角），产出 KukaArcTechJobIR。
 
 #include "frontend/semantic_mapper.h"
+#include "utils/krl_utils.h"
 #include "utils/package_path.h"
 #include "utils/pose_conversion.h"
 
+#include <array>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
@@ -118,31 +120,76 @@ void append_sanitized_identifier(const std::string &src, std::string &out) {
     }
 }
 
-// ROB-010 (robot.motion.move_joint) 参数解析
+// ROB-010 (robot.motion.move_joint) 参数解析与关节轴名语义映射
 ErrorCode map_move_joint_payload(
     const nlohmann::json &param_json,
+    const std::unordered_map<std::string, std::string> &joint_axis_map,
     MoveJointStep &payload,
     std::string &error_message) {
     if (!param_json.contains("joint_names") ||
         !param_json.at("joint_names").is_array() ||
-        param_json.at("joint_names").size() != 6) {
-        error_message = "缺少合法的 joint_names（长度须为 6）。";
+        param_json.at("joint_names").empty()) {
+        error_message = "缺少合法的 joint_names（须为非空字符串数组）。";
         return ErrorCode::KA_JOB_INVALID;
     }
     if (!param_json.contains("target_rad") ||
         !param_json.at("target_rad").is_array() ||
-        param_json.at("target_rad").size() != 6) {
-        error_message = "缺少合法的 target_rad（长度须为 6）。";
+        param_json.at("target_rad").empty()) {
+        error_message = "缺少合法的 target_rad（须为非空数值数组）。";
         return ErrorCode::KA_JOB_INVALID;
     }
-    for (std::size_t j = 0; j < 6; ++j) {
-        if (!param_json.at("joint_names")[j].is_string() ||
-            !param_json.at("target_rad")[j].is_number()) {
+    const auto &names_json = param_json.at("joint_names");
+    const auto &rad_json = param_json.at("target_rad");
+    if (names_json.size() != rad_json.size()) {
+        error_message = "joint_names 与 target_rad 数组长度不一致。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    if (names_json.size() > utils::kMaxKrlE6AxisSlots) {
+        error_message = "joint_names 数量超出 KUKA E6AXIS 上限（12 轴）。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+
+    payload.joint_names.clear();
+    payload.target_rad.clear();
+    payload.resolved_axes.clear();
+    payload.joint_names.reserve(names_json.size());
+    payload.target_rad.reserve(rad_json.size());
+    payload.resolved_axes.reserve(names_json.size());
+
+    std::array<bool, utils::kMaxKrlE6AxisSlots> used_slots{};
+    used_slots.fill(false);
+
+    for (std::size_t j = 0; j < names_json.size(); ++j) {
+        if (!names_json[j].is_string() || !rad_json[j].is_number()) {
             error_message = "joint_names 或 target_rad 元素类型非法。";
             return ErrorCode::KA_JOB_INVALID;
         }
-        payload.joint_names[j] = param_json.at("joint_names")[j].get<std::string>();
-        payload.target_rad[j] = param_json.at("target_rad")[j].get<double>();
+        const std::string joint_name = names_json[j].get<std::string>();
+        if (joint_name.empty()) {
+            error_message = "joint_names 包含空关节名。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        const auto axis_it = joint_axis_map.find(utils::to_lower_ascii(joint_name));
+        if (axis_it == joint_axis_map.end() || axis_it->second.empty()) {
+            error_message = "未在 mapper.json 的 joint_axis_map 中注册关节名映射：" + joint_name;
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        const int slot = utils::parse_canonical_krl_axis_slot(axis_it->second);
+        if (slot < 0 || slot >= static_cast<int>(utils::kMaxKrlE6AxisSlots)) {
+            error_message = "joint_axis_map 目标轴名非法：" + axis_it->second;
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        const auto slot_idx = static_cast<std::size_t>(slot);
+        if (used_slots[slot_idx]) {
+            error_message =
+                "joint_names 中存在重复映射到 " + utils::krl_axis_slot_name(slot) + " 的关节名。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        used_slots[slot_idx] = true;
+
+        payload.joint_names.push_back(joint_name);
+        payload.target_rad.push_back(rad_json[j].get<double>());
+        payload.resolved_axes.push_back(JointAxisBinding{joint_name, axis_it->second});
     }
     if (param_json.contains("max_velocity_rad_s") &&
         param_json.at("max_velocity_rad_s").is_number()) {
@@ -287,8 +334,8 @@ void SemanticMapper::read_config(const std::string &config_path) {
     }
 
     try {
-        nlohmann::json j;
-        ifs >> j;
+        // 开启 ignore_comments=true，既支持标准 _comment_* 说明字段也支持 // 或 /* */ 注释
+        nlohmann::json j = nlohmann::json::parse(ifs, nullptr, true, true);
 
         if (j.contains("program_name_prefix") && j.at("program_name_prefix").is_string()) {
             config_.program_name_prefix = j.at("program_name_prefix").get<std::string>();
@@ -304,6 +351,9 @@ void SemanticMapper::read_config(const std::string &config_path) {
         if (j.contains("tool_id_map") && j.at("tool_id_map").is_object()) {
             config_.tool_id_map.clear();
             for (const auto &[k, v] : j.at("tool_id_map").items()) {
+                if (k.rfind("_comment", 0) == 0) {
+                    continue;
+                }
                 if (v.is_number_integer()) {
                     config_.tool_id_map[k] = v.get<int>();
                 }
@@ -312,6 +362,9 @@ void SemanticMapper::read_config(const std::string &config_path) {
         if (j.contains("frame_id_map") && j.at("frame_id_map").is_object()) {
             config_.frame_id_map.clear();
             for (const auto &[k, v] : j.at("frame_id_map").items()) {
+                if (k.rfind("_comment", 0) == 0) {
+                    continue;
+                }
                 if (v.is_number_integer()) {
                     config_.frame_id_map[k] = v.get<int>();
                 }
@@ -320,9 +373,35 @@ void SemanticMapper::read_config(const std::string &config_path) {
         if (j.contains("recipe_wdat_map") && j.at("recipe_wdat_map").is_object()) {
             config_.recipe_wdat_map.clear();
             for (const auto &[k, v] : j.at("recipe_wdat_map").items()) {
+                if (k.rfind("_comment", 0) == 0) {
+                    continue;
+                }
                 if (v.is_string()) {
                     config_.recipe_wdat_map[k] = v.get<std::string>();
                 }
+            }
+        }
+        if (j.contains("joint_axis_map") && j.at("joint_axis_map").is_object()) {
+            config_.joint_axis_map.clear();
+            for (const auto &[k, v] : j.at("joint_axis_map").items()) {
+                if (k.empty() || k.rfind("_comment", 0) == 0) {
+                    continue;
+                }
+                std::string target_axis;
+                if (v.is_string()) {
+                    target_axis = utils::to_upper_ascii(v.get<std::string>());
+                } else if (v.is_number_integer()) {
+                    const int axis_no = v.get<int>();
+                    if (axis_no >= 1 && axis_no <= static_cast<int>(utils::kKrlBaseAxisCount)) {
+                        target_axis = "A" + std::to_string(axis_no);
+                    }
+                }
+                if (utils::parse_canonical_krl_axis_slot(target_axis) < 0) {
+                    std::cerr << "[SemanticMapper] mapper.json 中 joint_axis_map 目标轴非法（仅支持 A1~A6 / E1~E6）："
+                              << k << std::endl;
+                    continue;
+                }
+                config_.joint_axis_map[utils::to_lower_ascii(k)] = target_axis;
             }
         }
     } catch (const std::exception &e) {
@@ -414,7 +493,8 @@ ErrorCode SemanticMapper::map_instruction_payload(
     std::string &error_message) const {
     if (capability_id == "robot.motion.move_joint") {
         MoveJointStep payload;
-        if (const auto err = map_move_joint_payload(param_json, payload, error_message);
+        if (const auto err =
+                map_move_joint_payload(param_json, config_.joint_axis_map, payload, error_message);
             err != ErrorCode::OK) {
             return err;
         }

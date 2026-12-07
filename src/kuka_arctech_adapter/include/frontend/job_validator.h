@@ -19,7 +19,9 @@ struct vali_config{
     int max_tool_id{16};//焊枪编号的最大值
     int max_base_id{32};//坐标系编号的最大值
     uint32_t max_seam_id{65535};//ArcTech 3.8 PLC 焊缝许可编号上限（0=未启用，1~65535=启用）
+    std::size_t min_weld_path_points{2};//焊接路径点的最小数量
     std::size_t max_weld_path_points{100};//焊接路径点的最大数量
+    std::size_t expected_joint_count{6};//关节运动期望的关节轴数量（KUKA E6AXIS 支持 1~12）
 
     double max_ptp_speed_percent{100.0};//点位移动速度的最大百分比
     double max_joint_velocity_rad_s{3.14};//关节运动最大角速度（rad/s）
