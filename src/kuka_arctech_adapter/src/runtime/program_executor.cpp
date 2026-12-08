@@ -41,7 +41,7 @@ struct ProgramExecutor::ExecutionSession {
           mode_name(trans != nullptr ? trans->mode_name()
                                      : to_transport_mode_string(TransportMode::MOCK)) {
         exec_res.backend_job_id = "b_" + ir.job_id;
-        result_doc = utils::make_job_result_json(ir.job_id, ir.trace_id, mode_name);
+        result_doc = utils::make_job_result_json(ir.job_id, ir.trace_id, mode_name, ir.dry_run);
     }
 
     // 由执行线程独占底层启停，先切到可观测的 STOPPING 状态再停机
@@ -68,8 +68,8 @@ struct ProgramExecutor::ExecutionSession {
         ErrorCode code,
         const std::string &msg,
         const std::string &raw_evidence = "") {
-        result_doc["step_results"].push_back(
-            utils::make_terminal_step_json(step, mode_name, state, code, msg, raw_evidence));
+        result_doc["step_results"].push_back(utils::make_terminal_step_json(
+            step, mode_name, state, code, msg, raw_evidence, job_ir.dry_run));
     }
 
     void fill_remaining_steps(
@@ -98,6 +98,16 @@ struct ProgramExecutor::ExecutionSession {
         return exec_res;
     }
 
+    // 程序启动前已收到停止请求：首步记为取消（对外 CANCELLED），后续步记为跳过（对外 NOT_EXECUTED）
+    ExecutionResult cancel_before_start(const std::string &msg) {
+        result_doc["stop_confirmed"] = true;
+        if (!job_ir.steps.empty()) {
+            append_step_terminal(job_ir.steps[0], step_state::kCanceled, ErrorCode::OK, msg);
+            fill_remaining_steps(1, step_state::kSkipped, ErrorCode::OK, "因作业已停止而未执行。");
+        }
+        return finalize_canceled(msg);
+    }
+
     ExecutionResult finalize_failed(
         ErrorCode code,
         const std::string &msg,
@@ -116,6 +126,7 @@ struct ProgramExecutor::ExecutionSession {
     ExecutionResult handle_stop_at_step(std::size_t step_idx, const std::string &cancel_msg) {
         const auto &step = job_ir.steps[step_idx];
         const CommandResult stop_res = stop_transport_once();
+        result_doc["stop_confirmed"] = stop_res.ok;
         if (!stop_res.ok) {
             append_step_terminal(
                 step,
@@ -146,6 +157,7 @@ struct ProgramExecutor::ExecutionSession {
         const std::string &fault_state_msg = "") {
         const auto &step = job_ir.steps[step_idx];
         const CommandResult stop_res = stop_transport_once();
+        result_doc["stop_confirmed"] = stop_res.ok;
         if (mark_fault_state) {
             transport->set_runtime_state(
                 program_state::kFault, weld_state::kFault, fault_state_msg);
@@ -196,9 +208,7 @@ ExecutionResult ProgramExecutor::execute(
 
     // 启动前先检查是否已收到停止/取消请求，避免取消后仍导出或启动程序
     if (stop_requested.load()) {
-        const std::string msg = "作业在启动前已按请求取消。";
-        session.fill_remaining_steps(0, step_state::kCanceled, ErrorCode::OK, msg);
-        return session.finalize_canceled(msg);
+        return session.cancel_before_start("作业在启动前已按请求取消。");
     }
 
     if (is_read_only_query_job(job_ir)) {
@@ -240,6 +250,7 @@ ExecutionResult ProgramExecutor::execute_query_only(
     for (std::size_t i = 0; i < total_steps; ++i) {
         const auto &step = job_ir.steps[i];
         if (stop_requested.load()) {
+            session.result_doc["stop_confirmed"] = true;
             session.append_step_terminal(
                 step, step_state::kCanceled, ErrorCode::OK, "只读查询在执行前已取消。");
             session.fill_remaining_steps(
@@ -259,7 +270,7 @@ ExecutionResult ProgramExecutor::execute_query_only(
         }
 
         session.result_doc["step_results"].push_back(
-            utils::make_mock_step_json(step, session.mode_name, "OK"));
+            utils::make_mock_step_json(step, session.mode_name, "OK", job_ir.dry_run));
     }
 
     return session.finalize_succeeded(session.mode_name + " 只读测量查询完成。");
@@ -294,9 +305,7 @@ bool ProgramExecutor::deploy_program_package(
     }
 
     if (stop_requested.load()) {
-        const std::string msg = "作业在导出/部署前已按请求停止。";
-        session.fill_remaining_steps(0, step_state::kCanceled, ErrorCode::OK, msg);
-        out_early_result = session.finalize_canceled(msg);
+        out_early_result = session.cancel_before_start("作业在导出/部署前已按请求停止。");
         return false;
     }
 
@@ -346,7 +355,8 @@ ExecutionResult ProgramExecutor::execute_manual_export(
             step_state::kSkipped,
             ErrorCode::KA_PROGRAM_START_FAILED,
             wait_msg,
-            deploy_res.raw_evidence);
+            deploy_res.raw_evidence,
+            job_ir.dry_run);
         step_json["evidence"]["adapter_state"] = program_state::kWaitingOperator;
         session.result_doc["step_results"].push_back(std::move(step_json));
     }
@@ -389,9 +399,7 @@ ExecutionResult ProgramExecutor::execute_online_program(
     }
 
     if (stop_requested.load()) {
-        const std::string msg = "作业在程序启动前已按请求停止。";
-        session.fill_remaining_steps(0, step_state::kCanceled, ErrorCode::OK, msg);
-        return session.finalize_canceled(msg);
+        return session.cancel_before_start("作业在程序启动前已按请求停止。");
     }
 
     if (const CommandResult select_res = transport_->select_program(pkg.program_name);
@@ -403,9 +411,7 @@ ExecutionResult ProgramExecutor::execute_online_program(
     }
 
     if (stop_requested.load()) {
-        const std::string msg = "作业在程序启动前已按请求停止。";
-        session.fill_remaining_steps(0, step_state::kCanceled, ErrorCode::OK, msg);
-        return session.finalize_canceled(msg);
+        return session.cancel_before_start("作业在程序启动前已按请求停止。");
     }
 
     if (const CommandResult start_res = transport_->start_program(pkg.program_name);
@@ -496,7 +502,7 @@ ExecutionResult ProgramExecutor::execute_online_program(
         }
 
         session.result_doc["step_results"].push_back(
-            utils::make_mock_step_json(step, session.mode_name, "simulated completion"));
+            utils::make_mock_step_json(step, session.mode_name, "simulated completion", job_ir.dry_run));
     }
 
     transport_->set_runtime_state(

@@ -1,5 +1,5 @@
-// 本文件实现契约要求的作业结果 JSON 组装逻辑，包括前置拒绝全量 SKIPPED 结果、
-// 步骤终态（FAILED / CANCELED / SKIPPED）结果以及 Mock 模式下的模拟观测输出。
+// 本文件实现契约要求的作业结果 JSON 组装逻辑，在通信序列化边界将内部模式与步骤终态
+// 转换为对外冻结枚举（MOCK/DRY_RUN/REAL 与 SUCCEEDED/FAILED/CANCELLED/NOT_EXECUTED/UNKNOWN）。
 
 #include "utils/result_json.h"
 
@@ -12,6 +12,7 @@
 #include "runtime/krc_transport.h"
 #include "utils/pose_conversion.h"
 #include "utils/time_utils.h"
+#include "utils/wire_status.h"
 
 namespace utils {
 namespace {
@@ -25,14 +26,20 @@ nlohmann::json kuka_pose_to_ros_json(const KukaPose &pose) {
     };
 }
 
-nlohmann::json make_evidence_json(const std::string &mode) {
-    return nlohmann::json{
-        {"mode", mode},
-        {"simulated", mode == to_transport_mode_string(TransportMode::MOCK)},
+nlohmann::json make_evidence_json(const std::string &mode, bool dry_run) {
+    const std::string wire_mode = to_wire_execution_mode(mode, dry_run);
+    nlohmann::json evidence{
+        {"mode", wire_mode},
+        {"simulated", is_simulated_transport_mode(mode)},
     };
+    // 非 MOCK 传输模式在转换为 DRY_RUN / REAL 后保留原始传输通道标识便于排障审计
+    if (!mode.empty() && mode != wire_mode) {
+        evidence["transport_mode"] = mode;
+    }
+    return evidence;
 }
 
-// 统一逐步结果的公共字段。A 组通过 index 和 instance_id 关联原始指令实例。
+// 统一逐步结果的公共字段，并在序列化边界完成内部步骤状态到对外枚举及 not_started 证据的转换。
 nlohmann::json make_step_result_json(
     uint32_t index,
     const std::string &instance_id,
@@ -42,11 +49,17 @@ nlohmann::json make_step_result_json(
     const std::string &message,
     nlohmann::json payload,
     nlohmann::json evidence) {
+    const std::string wire_state = to_wire_step_state(state);
+    if (wire_state == wire_step_state::kNotExecuted) {
+        evidence["not_started"] = true;
+    } else if (wire_state != wire_step_state::kSucceeded && !evidence.contains("not_started")) {
+        evidence["not_started"] = false;
+    }
     return nlohmann::json{
         {"index", index},
         {"instance_id", instance_id},
         {"instruction_id", instruction_id},
-        {"state", state},
+        {"state", wire_state},
         {"payload", std::move(payload)},
         {"error_code", to_error_code_string(code)},
         {"message", message},
@@ -199,10 +212,11 @@ struct MockStepOutputVisitor {
 void build_mock_step_output(
     const JobStep &job_step,
     const std::string &mode,
+    bool dry_run,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
-    out_evidence = make_evidence_json(mode);
+    out_evidence = make_evidence_json(mode, dry_run);
     out_evidence["observed_at"] = observed_at;
     std::visit(
         MockStepOutputVisitor{job_step.settle_duration_ms, observed_at, out_payload, out_evidence},
@@ -214,12 +228,13 @@ void build_mock_step_output(
 nlohmann::json make_job_result_json(
     const std::string &job_id,
     const std::string &trace_id,
-    const std::string &mode) {
+    const std::string &mode,
+    bool dry_run) {
     return nlohmann::json{
         {"contract_version", "1.0"},
         {"job_id", job_id},
         {"trace_id", trace_id},
-        {"mode", mode},
+        {"mode", to_wire_execution_mode(mode, dry_run)},
         {"step_results", nlohmann::json::array()},
     };
 }
@@ -229,13 +244,13 @@ std::string make_rejected_result_json(
     const std::string &mode,
     ErrorCode code,
     const std::string &message) {
-    auto result = make_job_result_json(goal.job_id, goal.trace_id, mode);
+    auto result = make_job_result_json(goal.job_id, goal.trace_id, mode, goal.dry_run);
     auto &steps = result["step_results"];
     // 同一次作业拒绝产生的所有跳过记录共用拒绝时刻。
     const std::string observed_at = utc_now_iso8601();
     for (std::size_t i = 0; i < goal.instructions.size(); ++i) {
         const auto &instruction = goal.instructions[i];
-        auto evidence = make_evidence_json(mode);
+        auto evidence = make_evidence_json(mode, goal.dry_run);
         evidence["observed_at"] = observed_at;
         steps.push_back(make_step_result_json(
             static_cast<uint32_t>(i),
@@ -256,8 +271,9 @@ nlohmann::json make_terminal_step_json(
     const std::string &state,
     ErrorCode code,
     const std::string &message,
-    const std::string &raw_evidence) {
-    auto evidence = make_evidence_json(mode);
+    const std::string &raw_evidence,
+    bool dry_run) {
+    auto evidence = make_evidence_json(mode, dry_run);
     evidence["observed_at"] = utc_now_iso8601();
     if (!raw_evidence.empty()) {
         evidence["raw"] = raw_evidence;
@@ -276,11 +292,12 @@ nlohmann::json make_terminal_step_json(
 nlohmann::json make_mock_step_json(
     const JobStep &step,
     const std::string &mode,
-    const std::string &message) {
+    const std::string &message,
+    bool dry_run) {
     const std::string observed_at = utc_now_iso8601();
     nlohmann::json payload;
     nlohmann::json evidence;
-    build_mock_step_output(step, mode, observed_at, payload, evidence);
+    build_mock_step_output(step, mode, dry_run, observed_at, payload, evidence);
     return make_step_result_json(
         step.index,
         step.instance_id,

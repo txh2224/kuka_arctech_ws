@@ -41,6 +41,7 @@ public:
     std::atomic<bool> stop_requested{false};//标记是否请求停止
     std::atomic<bool> terminal{false};//标记是否已经终止
     std::atomic<bool> stop_failed{false};//标记是否因停机失败锁槽，需再次确认停机后释放
+    std::atomic<uint8_t> stage{static_cast<uint8_t>(ExecutionStage::VALIDATING)};//记录当前任务所处流水线阶段
 
 };
 
@@ -95,9 +96,11 @@ private:
         const std::string &message) const;
         
     FeedbackCallback make_feedback_callback(
+        active_job &job,
         const std::shared_ptr<ExecuteGoalHandle> &goal_handle);
 
     void on_executor_feedback(
+        active_job *job,
         std::shared_ptr<ExecuteGoalHandle> goal_handle,
         uint8_t stage,
         uint32_t current_index,

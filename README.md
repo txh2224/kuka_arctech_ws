@@ -39,6 +39,7 @@ kuka_arctech_ws/
 │   │   │       ├── krl_utils.*                 #       KRL 程序名/轴名/枚举校验、注释换行清洗、CRLF 与数值格式化
 │   │   │       ├── package_path.*              #       ROS 2 包 share 目录与本地路径回退解析
 │   │   │       ├── pose_conversion.*           #       ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
+│   │   │       ├── wire_status.*               #       ROS 2 通信边界对外状态与模式枚举转换
 │   │   │       ├── result_json.*               #       统一组装契约要求的 result_json / step_results / evidence
 │   │   │       ├── sha256.*                    #       生成 .src / .dat 的 SHA-256 指纹
 │   │   │       ├── time_utils.*                #       UTC ISO-8601 毫秒时间戳格式化

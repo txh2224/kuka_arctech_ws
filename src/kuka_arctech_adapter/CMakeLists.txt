@@ -26,6 +26,7 @@ add_library(adapter_node_component SHARED
   src/utils/result_json.cpp
   src/utils/sha256.cpp
   src/utils/time_utils.cpp
+  src/utils/wire_status.cpp
 )
 target_compile_features(adapter_node_component PRIVATE cxx_std_17)
 target_include_directories(adapter_node_component PRIVATE

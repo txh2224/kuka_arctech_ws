@@ -19,6 +19,7 @@
 #include "adapter_node.h"
 #include "common/error_code.h"
 #include "common/job_ir.h"
+#include "common/status_constants.h"
 #include "compiler/static_checker.h"
 #include "compiler/template_engine.h"
 #include "compiler/weld_recipe_loader.h"
@@ -30,7 +31,9 @@
 #include "utils/debug_recorder.h"
 #include "utils/krl_utils.h"
 #include "utils/package_path.h"
+#include "utils/result_json.h"
 #include "utils/time_utils.h"
+#include "utils/wire_status.h"
 
 namespace {
 
@@ -621,12 +624,14 @@ TEST(KukaArcTechAdapterTest, StepTimeoutCrossedDuringFinalWaitTriggersStop) {
     EXPECT_EQ(transport->read_status().program_state, "STOPPED");
 
     const auto doc = nlohmann::json::parse(result.result_json);
+    EXPECT_TRUE(doc.at("stop_confirmed").get<bool>());
     const auto &steps = doc.at("step_results");
     ASSERT_EQ(steps.size(), 2u);
     EXPECT_EQ(steps[0].at("state").get<std::string>(), "FAILED");
     EXPECT_EQ(steps[0].at("error_code").get<std::string>(), "KA_PROGRAM_TIMEOUT");
     EXPECT_EQ(steps[1].at("instance_id").get<std::string>(), "inst_remaining");
-    EXPECT_EQ(steps[1].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(steps[1].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(steps[1].at("evidence").at("not_started").get<bool>());
 }
 
 // KA-T09: 停机确认、停机失败归并 KA_STOP_FAILED、Manual 模式语义与原子落盘
@@ -681,8 +686,17 @@ TEST(KukaArcTechAdapterTest, KA_T09_StopFailedNormalizationAndManualSemantics) {
     EXPECT_EQ(m_res.outcome, ExecutionOutcome::FAILED);
     EXPECT_EQ(m_res.error_code, ErrorCode::KA_PROGRAM_START_FAILED);
     const auto m_doc = nlohmann::json::parse(m_res.result_json);
+    EXPECT_EQ(m_doc.at("mode").get<std::string>(), "DRY_RUN");
     ASSERT_EQ(m_doc.at("step_results").size(), 2u);
-    EXPECT_EQ(m_doc.at("step_results")[0].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(m_doc.at("step_results")[0].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_EQ(
+        m_doc.at("step_results")[0].at("evidence").at("mode").get<std::string>(),
+        "DRY_RUN");
+    EXPECT_EQ(
+        m_doc.at("step_results")[0].at("evidence").at("transport_mode").get<std::string>(),
+        "MANUAL");
+    EXPECT_FALSE(m_doc.at("step_results")[0].at("evidence").at("simulated").get<bool>());
+    EXPECT_TRUE(m_doc.at("step_results")[0].at("evidence").at("not_started").get<bool>());
     EXPECT_EQ(
         m_doc.at("step_results")[0].at("evidence").at("adapter_state").get<std::string>(),
         "WAITING_OPERATOR");
@@ -1032,10 +1046,12 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     EXPECT_EQ(fault_res.outcome, ExecutionOutcome::FAILED);
     EXPECT_EQ(fault_res.error_code, ErrorCode::KA_STOP_FAILED);
     const auto fault_doc = nlohmann::json::parse(fault_res.result_json);
+    EXPECT_FALSE(fault_doc.at("stop_confirmed").get<bool>());
     ASSERT_EQ(fault_doc.at("step_results").size(), 2u);
     EXPECT_EQ(fault_doc.at("step_results")[0].at("state").get<std::string>(), "FAILED");
     EXPECT_EQ(fault_doc.at("step_results")[0].at("error_code").get<std::string>(), "KA_STOP_FAILED");
-    EXPECT_EQ(fault_doc.at("step_results")[1].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(fault_doc.at("step_results")[1].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(fault_doc.at("step_results")[1].at("evidence").at("not_started").get<bool>());
     const std::string raw_ev = fault_doc.at("evidence").at("raw").get<std::string>();
     EXPECT_NE(raw_ev.find("ARC_10134"), std::string::npos);
     EXPECT_NE(raw_ev.find("stop_failed="), std::string::npos);
@@ -1058,9 +1074,11 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     EXPECT_EQ(seam_res.outcome, ExecutionOutcome::FAILED);
     EXPECT_EQ(seam_res.error_code, ErrorCode::KA_STOP_FAILED);
     const auto seam_doc = nlohmann::json::parse(seam_res.result_json);
+    EXPECT_FALSE(seam_doc.at("stop_confirmed").get<bool>());
     ASSERT_EQ(seam_doc.at("step_results").size(), 3u);
     EXPECT_EQ(seam_doc.at("step_results")[1].at("error_code").get<std::string>(), "KA_STOP_FAILED");
-    EXPECT_EQ(seam_doc.at("step_results")[2].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(seam_doc.at("step_results")[2].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(seam_doc.at("step_results")[2].at("evidence").at("not_started").get<bool>());
     EXPECT_NE(
         seam_doc.at("evidence").at("raw").get<std::string>().find("seam_permission_denied"),
         std::string::npos);
@@ -1080,9 +1098,12 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     EXPECT_EQ(verified_res.outcome, ExecutionOutcome::FAILED);
     EXPECT_EQ(verified_res.error_code, ErrorCode::KA_PROGRAM_START_FAILED);
     const auto verified_doc = nlohmann::json::parse(verified_res.result_json);
+    EXPECT_EQ(verified_doc.at("mode").get<std::string>(), "DRY_RUN");
     ASSERT_EQ(verified_doc.at("step_results").size(), 2u);
-    EXPECT_EQ(verified_doc.at("step_results")[0].at("state").get<std::string>(), "SKIPPED");
-    EXPECT_EQ(verified_doc.at("step_results")[1].at("state").get<std::string>(), "SKIPPED");
+    EXPECT_EQ(verified_doc.at("step_results")[0].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_EQ(verified_doc.at("step_results")[1].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(verified_doc.at("step_results")[0].at("evidence").at("not_started").get<bool>());
+    EXPECT_TRUE(verified_doc.at("step_results")[1].at("evidence").at("not_started").get<bool>());
 }
 
 // AdapterNode 扁平化流水线端到端单测：覆盖非法拒绝、只读查询直通与运动作业执行
@@ -1444,4 +1465,304 @@ TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) 
     EXPECT_NE(pkg.dat_content.find("A6 -28.648"), std::string::npos) << pkg.dat_content;
     EXPECT_NE(pkg.dat_content.find(",E1 57.296,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"), std::string::npos)
         << pkg.dat_content;
+}
+
+// 通信边界对外状态枚举纯转换与 ProgramExecutor / result_json 对外契约单测
+TEST(KukaArcTechAdapterTest, WireStatusBoundaryTranslationUnit) {
+    // 1. 内部状态常量保持原样，不破坏底层 KrcStatus 与内部逻辑语义
+    EXPECT_STREQ(program_state::kReady, "READY");
+    EXPECT_STREQ(program_state::kWaitingOperator, "WAITING_OPERATOR");
+    EXPECT_STREQ(weld_state::kArcOff, "ARC_OFF");
+    EXPECT_STREQ(weld_state::kArcOn, "ARC_ON");
+    EXPECT_STREQ(weld_state::kWelding, "WELDING");
+    EXPECT_STREQ(step_state::kCanceled, "CANCELED");
+    EXPECT_STREQ(step_state::kSkipped, "SKIPPED");
+
+    // 2. BackendStatus.program_state 边界转换（含活动阶段覆盖与 KA_STOP_FAILED 锁槽）
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kIdle), "IDLE");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kReady), "IDLE");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kRunning), "RUNNING");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kStopping), "STOPPING");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kStopped), "STOPPED");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kFault), "FAULT");
+    EXPECT_STREQ(utils::to_wire_program_state(program_state::kWaitingOperator), "UNKNOWN");
+    EXPECT_STREQ(utils::to_wire_program_state("UNRECOGNIZED_STATE"), "UNKNOWN");
+
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kIdle,
+            true,
+            static_cast<uint8_t>(ExecutionStage::VALIDATING),
+            false,
+            false),
+        "VALIDATING");
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kReady,
+            true,
+            static_cast<uint8_t>(ExecutionStage::COMPILING),
+            false,
+            false),
+        "COMPILING");
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kWaitingOperator,
+            true,
+            static_cast<uint8_t>(ExecutionStage::VALIDATING),
+            false,
+            false),
+        "VALIDATING");
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kRunning,
+            true,
+            static_cast<uint8_t>(ExecutionStage::WELDING),
+            false,
+            false),
+        "RUNNING");
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kRunning,
+            true,
+            static_cast<uint8_t>(ExecutionStage::RUNNING),
+            true,
+            false),
+        "STOPPING");
+    // KA_STOP_FAILED 锁槽时底层残留 STOPPING 必须转为 UNKNOWN，若已明确 FAULT 则保留 FAULT
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kStopping,
+            false,
+            static_cast<uint8_t>(ExecutionStage::IDLE),
+            false,
+            true),
+        "UNKNOWN");
+    EXPECT_STREQ(
+        utils::resolve_wire_program_state(
+            program_state::kFault,
+            false,
+            static_cast<uint8_t>(ExecutionStage::IDLE),
+            false,
+            true),
+        "FAULT");
+
+    // 3. BackendStatus.weld_state 边界转换
+    EXPECT_STREQ(utils::to_wire_weld_state(weld_state::kArcOff), "OFF");
+    EXPECT_STREQ(utils::to_wire_weld_state(weld_state::kArcOn), "ON");
+    EXPECT_STREQ(utils::to_wire_weld_state(weld_state::kWelding), "ON");
+    EXPECT_STREQ(utils::to_wire_weld_state(weld_state::kFault), "UNKNOWN");
+    EXPECT_STREQ(utils::resolve_wire_weld_state(weld_state::kArcOff, true), "UNKNOWN");
+
+    // 4. result_json mode 与 step_results[*].state 边界转换
+    EXPECT_STREQ(utils::to_wire_execution_mode("MOCK", true), "MOCK");
+    EXPECT_STREQ(utils::to_wire_execution_mode("MOCK", false), "MOCK");
+    EXPECT_STREQ(utils::to_wire_execution_mode("MANUAL", true), "DRY_RUN");
+    EXPECT_STREQ(utils::to_wire_execution_mode("MANUAL", false), "REAL");
+    EXPECT_STREQ(utils::to_wire_execution_mode("VERIFIED", true), "DRY_RUN");
+    EXPECT_STREQ(utils::to_wire_execution_mode("VERIFIED", false), "REAL");
+    EXPECT_TRUE(utils::is_simulated_transport_mode("MOCK"));
+    EXPECT_FALSE(utils::is_simulated_transport_mode("MANUAL"));
+    EXPECT_FALSE(utils::is_simulated_transport_mode("VERIFIED"));
+
+    EXPECT_STREQ(utils::to_wire_step_state(step_state::kSucceeded), "SUCCEEDED");
+    EXPECT_STREQ(utils::to_wire_step_state(step_state::kFailed), "FAILED");
+    EXPECT_STREQ(utils::to_wire_step_state(step_state::kCanceled), "CANCELLED");
+    EXPECT_STREQ(utils::to_wire_step_state(step_state::kSkipped), "NOT_EXECUTED");
+    EXPECT_STREQ(utils::to_wire_step_state("GARBAGE"), "UNKNOWN");
+
+    // 5. 前置拒绝 result_json 与启动前取消契约：唯一 CANCELLED + 尾随 NOT_EXECUTED + stop_confirmed
+    auto goal = make_goal("wire_cancel_job", false);
+    goal.instructions.push_back(make_joint_inst("inst_c1"));
+    goal.instructions.push_back(make_joint_inst("inst_c2"));
+    goal.instructions.push_back(make_joint_inst("inst_c3"));
+
+    const auto rejected_doc = nlohmann::json::parse(utils::make_rejected_result_json(
+        goal, "MANUAL", ErrorCode::KA_JOB_INVALID, "invalid job"));
+    EXPECT_EQ(rejected_doc.at("mode").get<std::string>(), "REAL");
+    ASSERT_EQ(rejected_doc.at("step_results").size(), 3u);
+    for (const auto &s : rejected_doc.at("step_results")) {
+        EXPECT_EQ(s.at("state").get<std::string>(), "NOT_EXECUTED");
+        EXPECT_EQ(s.at("evidence").at("mode").get<std::string>(), "REAL");
+        EXPECT_EQ(s.at("evidence").at("transport_mode").get<std::string>(), "MANUAL");
+        EXPECT_FALSE(s.at("evidence").at("simulated").get<bool>());
+        EXPECT_TRUE(s.at("evidence").at("not_started").get<bool>());
+    }
+
+    SemanticMapper mapper;
+    KukaArcTechJobIR ir;
+    std::string err_msg;
+    ASSERT_EQ(mapper.map(goal, ir, err_msg), ErrorCode::OK) << err_msg;
+
+    auto transport = std::make_shared<MockKrcTransport>();
+    ProgramExecutor executor(transport, 10);
+    std::atomic<bool> pre_stop{true};
+    const auto pre_cancel_res = executor.execute(ir, pre_stop, nullptr, nullptr);
+    EXPECT_EQ(pre_cancel_res.outcome, ExecutionOutcome::CANCELED);
+    const auto pre_doc = nlohmann::json::parse(pre_cancel_res.result_json);
+    EXPECT_EQ(pre_doc.at("mode").get<std::string>(), "MOCK");
+    EXPECT_TRUE(pre_doc.at("stop_confirmed").get<bool>());
+    ASSERT_EQ(pre_doc.at("step_results").size(), 3u);
+    EXPECT_EQ(pre_doc.at("step_results")[0].at("state").get<std::string>(), "CANCELLED");
+    EXPECT_FALSE(pre_doc.at("step_results")[0].at("evidence").at("not_started").get<bool>());
+    EXPECT_EQ(pre_doc.at("step_results")[1].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(pre_doc.at("step_results")[1].at("evidence").at("not_started").get<bool>());
+    EXPECT_EQ(pre_doc.at("step_results")[2].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_TRUE(pre_doc.at("step_results")[2].at("evidence").at("not_started").get<bool>());
+}
+
+// AdapterNode ROS 2 通信边界广播与 Manual 导出状态枚举合规集成单测（不使用 lambda）
+TEST(KukaArcTechAdapterTest, AdapterNodeWireStatusBroadcastAndManualExportContract) {
+    namespace fs = std::filesystem;
+
+    struct RclcppSession {
+        bool initialized_here{false};
+        RclcppSession() {
+            if (!rclcpp::ok()) {
+                rclcpp::init(0, nullptr);
+                initialized_here = true;
+            }
+        }
+        ~RclcppSession() {
+            if (initialized_here && rclcpp::ok()) {
+                rclcpp::shutdown();
+            }
+        }
+    } session;
+
+    const fs::path export_root =
+        fs::temp_directory_path() /
+        ("kuka_wire_manual_node_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct TempDirCleanup {
+        fs::path dir;
+        ~TempDirCleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{export_root};
+
+    struct StatusCollector {
+        std::mutex mutex;
+        std::vector<AdapterNode::BackendStatus> messages;
+
+        void on_status(const AdapterNode::BackendStatus::SharedPtr msg) {
+            std::lock_guard<std::mutex> lock(mutex);
+            messages.push_back(*msg);
+        }
+
+        std::size_t count() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return messages.size();
+        }
+
+        std::vector<AdapterNode::BackendStatus> snapshot() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return messages;
+        }
+    } collector;
+
+    struct ExecutorRunner {
+        rclcpp::executors::MultiThreadedExecutor exec;
+        std::thread thread;
+        static void run(rclcpp::executors::MultiThreadedExecutor *executor) {
+            executor->spin();
+        }
+        void start() {
+            thread = std::thread(&ExecutorRunner::run, &exec);
+        }
+        ~ExecutorRunner() {
+            exec.cancel();
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } runner;
+
+    rclcpp::NodeOptions opts;
+    opts.arguments({"--ros-args", "-r", "__ns:=/wire_manual_test"});
+    opts.append_parameter_override("transport_mode", "manual");
+    opts.append_parameter_override("manual_export_dir", export_root.string());
+    opts.append_parameter_override("templates_dir", templates_root_path());
+    opts.append_parameter_override("validator_config_path", validator_config_path());
+    opts.append_parameter_override("debug_dir", "");
+
+    auto adapter = std::make_shared<AdapterNode>(opts);
+    auto client_node = std::make_shared<rclcpp::Node>("test_wire_status_client");
+    auto status_sub = client_node->create_subscription<AdapterNode::BackendStatus>(
+        "/wire_manual_test/adapter/kuka_arctech/status",
+        10,
+        std::bind(&StatusCollector::on_status, &collector, std::placeholders::_1));
+    auto action_client = rclcpp_action::create_client<AdapterNode::ExecuteBackendJob>(
+        client_node, "/wire_manual_test/adapter/kuka_arctech/execute_job");
+
+    runner.exec.add_node(adapter);
+    runner.exec.add_node(client_node);
+    runner.start();
+
+    ASSERT_TRUE(action_client->wait_for_action_server(std::chrono::seconds(5)));
+
+    // 等待导出前初始状态广播（内部 IDLE + ARC_OFF -> 对外 IDLE + OFF）
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (collector.count() == 0 && std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_GT(collector.count(), 0u);
+
+    // 提交 Manual 模式 dry_run=true 作业：导出后内部切换为 WAITING_OPERATOR，对外必须转换为 UNKNOWN
+    auto goal = make_goal("manual_wire_job", true);
+    goal.instructions.push_back(make_joint_inst("inst_mw_1"));
+    goal.instructions.push_back(make_linear_inst("inst_mw_2"));
+
+    auto gh_future = action_client->async_send_goal(goal);
+    ASSERT_EQ(gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto gh = gh_future.get();
+    ASSERT_NE(gh, nullptr);
+    auto res_future = action_client->async_get_result(gh);
+    ASSERT_EQ(res_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto wrapped = res_future.get();
+    EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::ABORTED);
+    EXPECT_FALSE(wrapped.result->success);
+
+    // artifact_manifest_json 包含完整摘要，而 result_json 对外输出 DRY_RUN + NOT_EXECUTED 并在 evidence 保留 transport_mode=MANUAL
+    const auto manifest = nlohmann::json::parse(wrapped.result->artifact_manifest_json);
+    EXPECT_TRUE(manifest.at("dry_run").get<bool>());
+    EXPECT_FALSE(manifest.at("src_sha256").get<std::string>().empty());
+
+    const auto result_doc = nlohmann::json::parse(wrapped.result->result_json);
+    EXPECT_EQ(result_doc.at("mode").get<std::string>(), "DRY_RUN");
+    ASSERT_EQ(result_doc.at("step_results").size(), 2u);
+    EXPECT_EQ(result_doc.at("step_results")[0].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_EQ(
+        result_doc.at("step_results")[0].at("evidence").at("transport_mode").get<std::string>(),
+        "MANUAL");
+    EXPECT_TRUE(result_doc.at("step_results")[0].at("evidence").at("not_started").get<bool>());
+    EXPECT_EQ(
+        result_doc.at("step_results")[0].at("evidence").at("adapter_state").get<std::string>(),
+        "WAITING_OPERATOR");
+
+    // 再等待至少一次导出后的周期状态广播
+    const std::size_t count_after_job = collector.count();
+    const auto post_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (collector.count() <= count_after_job && std::chrono::steady_clock::now() < post_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const auto statuses = collector.snapshot();
+    ASSERT_GT(statuses.size(), count_after_job);
+
+    auto is_valid_wire_program = false;
+    for (const auto &st : statuses) {
+        const bool prog_ok =
+            (st.program_state == "IDLE" || st.program_state == "VALIDATING" ||
+             st.program_state == "COMPILING" || st.program_state == "RUNNING" ||
+             st.program_state == "STOPPING" || st.program_state == "STOPPED" ||
+             st.program_state == "FAULT" || st.program_state == "UNKNOWN");
+        const bool weld_ok =
+            (st.weld_state == "OFF" || st.weld_state == "ON" || st.weld_state == "UNKNOWN");
+        EXPECT_TRUE(prog_ok) << "非法对外 program_state: " << st.program_state;
+        EXPECT_TRUE(weld_ok) << "非法对外 weld_state: " << st.weld_state;
+        is_valid_wire_program = prog_ok && weld_ok;
+    }
+    EXPECT_TRUE(is_valid_wire_program);
+    EXPECT_FALSE(statuses.back().controller_connected);
+    EXPECT_EQ(statuses.back().program_state, "UNKNOWN");
+    EXPECT_EQ(statuses.back().weld_state, "OFF");
 }

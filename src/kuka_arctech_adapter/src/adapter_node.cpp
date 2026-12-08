@@ -11,6 +11,7 @@
 #include "utils/package_path.h"
 #include "utils/result_json.h"
 #include "utils/terminal_color.h"
+#include "utils/wire_status.h"
 
 #include <chrono>
 #include <functional>
@@ -215,11 +216,12 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     const auto goal = goal_handle->get_goal();
 
     //创建反馈回调函数，绑定当前任务的 Action Goal
-    const auto feedback_callback = make_feedback_callback(goal_handle);
+    const auto feedback_callback = make_feedback_callback(job, goal_handle);
 
     std::string error_message;
 
     //检查当前任务是否合法
+    job.stage.store(static_cast<uint8_t>(ExecutionStage::VALIDATING));
     publish_feedback(
         *goal_handle,
         static_cast<uint8_t>(ExecutionStage::VALIDATING),
@@ -249,6 +251,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     if (is_read_only_query_job(job_ir)) {
         // 沟槽的，你整个这玩意干嘛？
         // 只读测量作业（如单条 WLD-024）直接走查询路径，不渲染也不部署 KRL 运动程序
+        job.stage.store(static_cast<uint8_t>(ExecutionStage::RUNNING));
         const auto exec_res = program_executor_.execute(
             job_ir,
             job.stop_requested,
@@ -258,6 +261,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     }
 
     // 通过黄金模板生成 .src/.dat 并做静态校验和 manifest 生成
+    job.stage.store(static_cast<uint8_t>(ExecutionStage::COMPILING));
     publish_feedback(
         *goal_handle,
         static_cast<uint8_t>(ExecutionStage::COMPILING),
@@ -337,11 +341,13 @@ std::string AdapterNode::make_rejected_result_json(
 }
 
 FeedbackCallback AdapterNode::make_feedback_callback(
+    active_job &job,
     const std::shared_ptr<ExecuteGoalHandle> &goal_handle) {
     // 执行器只提供进度数据，这里绑定当前作业的 Action Goal。
     return std::bind(
         &AdapterNode::on_executor_feedback,
         this,
+        &job,
         goal_handle,
         std::placeholders::_1,
         std::placeholders::_2,
@@ -351,12 +357,16 @@ FeedbackCallback AdapterNode::make_feedback_callback(
 }
 
 void AdapterNode::on_executor_feedback(
+    active_job *job,
     std::shared_ptr<ExecuteGoalHandle> goal_handle,
     uint8_t stage,
     uint32_t current_index,
     float progress,
     const std::string &instruction_id,
     const std::string &message) {
+    if (job != nullptr) {
+        job->stage.store(stage);
+    }
     publish_feedback(*goal_handle, stage, current_index, progress, instruction_id, message);
 }
 
@@ -558,6 +568,8 @@ void AdapterNode::publish_status() {
 
     const KrcStatus krc_status = transport_->read_status();
     std::string active_job_id;
+    bool has_active_job = false;
+    uint8_t active_stage = static_cast<uint8_t>(ExecutionStage::IDLE);
     bool stop_failed_latched = false;
     bool stopping_active = false;
     {
@@ -565,16 +577,26 @@ void AdapterNode::publish_status() {
         if (current_job_ && (!current_job_->terminal.load() || current_job_->stop_failed.load())) {
             active_job_id = current_job_->job_id;
             stop_failed_latched = current_job_->stop_failed.load();
-            stopping_active = !current_job_->terminal.load() && current_job_->stop_requested.load();
+            has_active_job = !current_job_->terminal.load();
+            active_stage = current_job_->stage.load();
+            stopping_active = has_active_job && current_job_->stop_requested.load();
         }
     }
 
+    // 在 ROS 2 通信发布边界将内部控制器/执行器状态统一转换为 A 组冻结对外枚举
     BackendStatus msg;
     msg.stamp = now();
     msg.backend = "kuka_arctech";
     msg.controller_connected = krc_status.controller_connected;
-    msg.program_state = stopping_active ? program_state::kStopping : krc_status.program_state;
-    msg.weld_state = krc_status.weld_state;
+    msg.program_state = utils::resolve_wire_program_state(
+        krc_status.program_state,
+        has_active_job,
+        active_stage,
+        stopping_active,
+        stop_failed_latched);
+    msg.weld_state = utils::resolve_wire_weld_state(
+        krc_status.weld_state,
+        stop_failed_latched);
     msg.current_job_id = active_job_id;
     msg.current_program = krc_status.current_program;
     msg.fault_code =
