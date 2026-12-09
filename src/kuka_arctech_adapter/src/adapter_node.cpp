@@ -73,22 +73,18 @@ std::shared_ptr<IKrcTransport> create_transport_from_param(rclcpp::Node &node) {
         "未知的 transport_mode='" + raw_mode + "'，允许值：mock / manual（后续支持 verified）。");
 }
 
-JobValidator create_job_validator_from_param(rclcpp::Node &node) {
+// validator.json 只加载一次，JobValidator 与 StaticChecker 共用；配置非法时抛 utils::ConfigError，节点启动失败
+vali_config load_validator_config_from_param(rclcpp::Node &node) {
     const std::string config_path =
         node.declare_parameter<std::string>("validator_config_path", "");
-    if (!config_path.empty()) {
-        return JobValidator(config_path);
-    }
-    return JobValidator();
+    return load_validator_config(
+        config_path.empty() ? default_validator_config_path() : config_path);
 }
 
-SemanticMapper create_semantic_mapper_from_param(rclcpp::Node &node) {
+MapperConfig load_mapper_config_from_param(rclcpp::Node &node) {
     const std::string config_path =
         node.declare_parameter<std::string>("mapper_config_path", "");
-    if (!config_path.empty()) {
-        return SemanticMapper(config_path);
-    }
-    return SemanticMapper();
+    return load_mapper_config(config_path.empty() ? default_mapper_config_path() : config_path);
 }
 
 // 创建模板引擎，若 templates_dir 为空则使用内置模板
@@ -106,22 +102,16 @@ TemplateEngine create_template_engine_from_param(rclcpp::Node &node) {
     return TemplateEngine();
 }
 
-StaticChecker create_static_checker_from_param(rclcpp::Node &node) {
-    const std::string config_path = node.get_parameter("validator_config_path").as_string();
-    if (!config_path.empty()) {
-        return StaticChecker(config_path);
-    }
-    return StaticChecker();
-}
 
 }  // namespace
 
 AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
     : rclcpp::Node("adapter_node", options),
-      job_validator_(create_job_validator_from_param(*this)),
-      semantic_mapper_(create_semantic_mapper_from_param(*this)),
+      validator_config_(load_validator_config_from_param(*this)),
+      job_validator_(validator_config_),
+      semantic_mapper_(load_mapper_config_from_param(*this)),
       template_engine_(create_template_engine_from_param(*this)),
-      static_checker_(create_static_checker_from_param(*this)),
+      static_checker_(validator_config_),
       transport_(create_transport_from_param(*this)),
       program_executor_(transport_) {
     const auto debug_dir = declare_parameter<std::string>("debug_dir", "debug");

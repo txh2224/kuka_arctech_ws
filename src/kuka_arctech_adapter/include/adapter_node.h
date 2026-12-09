@@ -139,6 +139,7 @@ private:
 
     //成员变量
 
+    vali_config validator_config_;//validator.json 配置，构造时加载一次，供 job_validator_ 与 static_checker_ 共用
     JobValidator job_validator_;//检查任务是否合法的对象
     SemanticMapper semantic_mapper_;//将Goal解析为IR的对象
     TemplateEngine template_engine_;//黄金模板实例化引擎

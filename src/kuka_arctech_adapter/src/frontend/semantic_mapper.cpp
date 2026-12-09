@@ -1,16 +1,12 @@
-// 本文件实现 SemanticMapper：加载 config/mapper.json 映射表，逐条解析 7 类原子指令的 JSON 参数，
+// 本文件实现 SemanticMapper：依据 mapper.json 映射表（由 config/mapper_config 加载），逐条解析 7 类原子指令的 JSON 参数，
 // 完成坐标系/焊枪/配方名称映射与单位换算（米/四元数 -> 毫米/欧拉角），产出 KukaArcTechJobIR。
 
 #include "frontend/semantic_mapper.h"
 #include "utils/krl_utils.h"
-#include "utils/package_path.h"
 #include "utils/pose_conversion.h"
 
 #include <array>
 #include <cctype>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -308,107 +304,6 @@ ErrorCode map_measure_process_payload(
 }
 
 }  // namespace
-
-SemanticMapper::SemanticMapper() {
-    read_config(
-        utils::resolve_package_share_path(std::filesystem::path("config") / "mapper.json")
-            .string());
-}
-
-SemanticMapper::SemanticMapper(const std::string &config_path) {
-    read_config(config_path);
-}
-
-void SemanticMapper::read_config(const std::string &config_path) {
-    if (!std::filesystem::exists(config_path)) {
-        std::cerr << "[SemanticMapper] 未找到配置文件，使用默认映射："
-                  << config_path << std::endl;
-        return;
-    }
-
-    std::ifstream ifs(config_path);
-    if (!ifs.is_open()) {
-        std::cerr << "[SemanticMapper] 无法打开配置文件，使用默认映射："
-                  << config_path << std::endl;
-        return;
-    }
-
-    try {
-        // 开启 ignore_comments=true，既支持标准 _comment_* 说明字段也支持 // 或 /* */ 注释
-        nlohmann::json j = nlohmann::json::parse(ifs, nullptr, true, true);
-
-        if (j.contains("program_name_prefix") && j.at("program_name_prefix").is_string()) {
-            config_.program_name_prefix = j.at("program_name_prefix").get<std::string>();
-        }
-        if (j.contains("max_program_name_length") &&
-            j.at("max_program_name_length").is_number_unsigned()) {
-            config_.max_program_name_length =
-                j.at("max_program_name_length").get<std::size_t>();
-        }
-        if (j.contains("default_seam_id") && j.at("default_seam_id").is_number_unsigned()) {
-            config_.default_seam_id = j.at("default_seam_id").get<uint32_t>();
-        }
-        if (j.contains("tool_id_map") && j.at("tool_id_map").is_object()) {
-            config_.tool_id_map.clear();
-            for (const auto &[k, v] : j.at("tool_id_map").items()) {
-                if (k.rfind("_comment", 0) == 0) {
-                    continue;
-                }
-                if (v.is_number_integer()) {
-                    config_.tool_id_map[k] = v.get<int>();
-                }
-            }
-        }
-        if (j.contains("frame_id_map") && j.at("frame_id_map").is_object()) {
-            config_.frame_id_map.clear();
-            for (const auto &[k, v] : j.at("frame_id_map").items()) {
-                if (k.rfind("_comment", 0) == 0) {
-                    continue;
-                }
-                if (v.is_number_integer()) {
-                    config_.frame_id_map[k] = v.get<int>();
-                }
-            }
-        }
-        if (j.contains("recipe_wdat_map") && j.at("recipe_wdat_map").is_object()) {
-            config_.recipe_wdat_map.clear();
-            for (const auto &[k, v] : j.at("recipe_wdat_map").items()) {
-                if (k.rfind("_comment", 0) == 0) {
-                    continue;
-                }
-                if (v.is_string()) {
-                    config_.recipe_wdat_map[k] = v.get<std::string>();
-                }
-            }
-        }
-        if (j.contains("joint_axis_map") && j.at("joint_axis_map").is_object()) {
-            config_.joint_axis_map.clear();
-            for (const auto &[k, v] : j.at("joint_axis_map").items()) {
-                if (k.empty() || k.rfind("_comment", 0) == 0) {
-                    continue;
-                }
-                std::string target_axis;
-                if (v.is_string()) {
-                    target_axis = utils::to_upper_ascii(v.get<std::string>());
-                } else if (v.is_number_integer()) {
-                    const int axis_no = v.get<int>();
-                    if (axis_no >= 1 && axis_no <= static_cast<int>(utils::kKrlBaseAxisCount)) {
-                        target_axis = "A" + std::to_string(axis_no);
-                    }
-                }
-                if (utils::parse_canonical_krl_axis_slot(target_axis) < 0) {
-                    std::cerr << "[SemanticMapper] mapper.json 中 joint_axis_map 目标轴非法（仅支持 A1~A6 / E1~E6）："
-                              << k << std::endl;
-                    continue;
-                }
-                config_.joint_axis_map[utils::to_lower_ascii(k)] = target_axis;
-            }
-        }
-    } catch (const std::exception &e) {
-        std::cerr << "[SemanticMapper] 解析配置文件失败，保留默认映射："
-                  << e.what() << std::endl;
-    }
-}
 
 std::string SemanticMapper::make_program_name(const std::string &job_id) const {
     std::string sanitized;

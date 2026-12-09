@@ -28,6 +28,7 @@
 #include "runtime/manual_krc_transport.h"
 #include "runtime/mock_krc_transport.h"
 #include "runtime/program_executor.h"
+#include "utils/json_config.h"
 #include "utils/debug_recorder.h"
 #include "utils/krl_utils.h"
 #include "utils/package_path.h"
@@ -1518,6 +1519,258 @@ TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) 
     EXPECT_NE(pkg.dat_content.find("A6 -28.648"), std::string::npos) << pkg.dat_content;
     EXPECT_NE(pkg.dat_content.find(",E1 57.296,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"), std::string::npos)
         << pkg.dat_content;
+}
+
+namespace {
+
+// 在临时目录中写配置文件，测试结束自动清理
+class TempConfigDir {
+public:
+    explicit TempConfigDir(const std::string &tag)
+        : dir_(std::filesystem::temp_directory_path() /
+               (tag + "_" +
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+        std::filesystem::create_directories(dir_);
+    }
+    ~TempConfigDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+    std::string write(const std::string &content) {
+        const auto path = dir_ / ("cfg_" + std::to_string(seq_++) + ".json");
+        std::ofstream ofs(path, std::ios::trunc);
+        ofs << content;
+        return path.string();
+    }
+    std::string missing() const { return (dir_ / "missing.json").string(); }
+
+private:
+    std::filesystem::path dir_;
+    int seq_{0};
+};
+
+// fn() 必须抛 utils::ConfigError，且错误信息包含 needle（用于确认报错能定位到具体字段）
+template <typename Fn>
+void expect_config_error(Fn &&fn, const std::string &needle) {
+    try {
+        fn();
+        ADD_FAILURE() << "期望抛出 utils::ConfigError，包含：" << needle;
+    } catch (const utils::ConfigError &e) {
+        EXPECT_NE(std::string(e.what()).find(needle), std::string::npos) << e.what();
+    }
+}
+
+}  // namespace
+
+// utils::ConfigNode 通用读取层：类型检查、键缺省保留原值、多级键、容器逐元素检查、未知字段与 _comment 处理
+TEST(KukaArcTechAdapterTest, JsonConfigLayerStrictReading) {
+    TempConfigDir tmp("kuka_json_config");
+    const std::string path = tmp.write(R"({
+        // JSONC 注释与 _comment 说明字段都应被接受
+        "_comment": "说明",
+        "enabled": true,
+        "count": 3,
+        "ratio": 0.5,
+        "name": "demo",
+        "speeds": [0.1, 0.2],
+        "ids": { "_comment": "说明", "a": 1, "b": 2 },
+        "outer": { "inner": 7, "_comment_x": 0 }
+    })");
+
+    {
+        auto root = utils::ConfigNode::load_file(path);
+        bool enabled = false;
+        int count = 0;
+        double ratio = 0.0;
+        std::string name;
+        std::vector<double> speeds;
+        std::unordered_map<std::string, int> ids;
+        int untouched = 42;
+        EXPECT_TRUE(root.read("enabled", enabled));
+        EXPECT_TRUE(root.read("count", count));
+        EXPECT_TRUE(root.read("ratio", ratio));
+        EXPECT_TRUE(root.read("name", name));
+        EXPECT_TRUE(root.read("speeds", speeds));
+        EXPECT_TRUE(root.read("ids", ids));
+        EXPECT_FALSE(root.read("absent", untouched));  // 键缺省：返回 false 且不改动原值
+        auto outer = root.section("outer");
+        int inner = 0;
+        EXPECT_TRUE(outer.read("inner", inner));
+        EXPECT_NO_THROW(outer.finish());
+        EXPECT_NO_THROW(root.finish());
+
+        EXPECT_TRUE(enabled);
+        EXPECT_EQ(count, 3);
+        EXPECT_DOUBLE_EQ(ratio, 0.5);
+        EXPECT_EQ(name, "demo");
+        EXPECT_EQ(speeds, (std::vector<double>{0.1, 0.2}));
+        EXPECT_EQ(ids.size(), 2u);  // _comment 键被跳过
+        EXPECT_EQ(ids.at("b"), 2);
+        EXPECT_EQ(untouched, 42);
+        EXPECT_EQ(inner, 7);
+        EXPECT_EQ(outer.keys(), (std::vector<std::string>{"inner"}));
+    }
+
+    // 类型错误：报错带完整键路径（含数组下标与子对象前缀）
+    {
+        auto root = utils::ConfigNode::load_file(path);
+        std::string as_string;
+        expect_config_error([&] { root.read("count", as_string); }, "'count' 应为字符串");
+        std::vector<std::string> names;
+        expect_config_error([&] { root.read("speeds", names); }, "'speeds[0]'");
+        std::unordered_map<std::string, std::string> wrong_map;
+        expect_config_error([&] { root.read("ids", wrong_map); }, "'ids.a'");
+        bool flag = false;
+        expect_config_error([&] { root.read("count", flag); }, "应为布尔值");
+        int as_int = 0;
+        expect_config_error([&] { root.read("ratio", as_int); }, "'ratio'");
+        expect_config_error([&] { root.section("count"); }, "'count' 应为对象");
+        expect_config_error([&] { root.section("absent"); }, "'absent' 缺失");
+    }
+
+    // 整数范围：超出目标类型或无符号收到负数都报错
+    {
+        auto root = utils::ConfigNode::load_file(
+            tmp.write(R"({ "big": 3000000000, "neg": -1, "outer": { "typo": 1 } })"));
+        int as_int = 0;
+        expect_config_error([&] { root.read("big", as_int); }, "'big'");
+        uint32_t as_u32 = 0;
+        expect_config_error([&] { root.read("neg", as_u32); }, "'neg'");
+        int64_t as_i64 = 0;
+        EXPECT_TRUE(root.read("big", as_i64));
+        EXPECT_EQ(as_i64, 3000000000LL);
+        // 未读取的键在 finish() 时报为未知字段，子对象报完整路径
+        auto outer = root.section("outer");
+        expect_config_error([&] { outer.finish(); }, "'outer.typo' 是未知字段");
+    }
+    {
+        auto root = utils::ConfigNode::load_file(tmp.write(R"({ "known": 1, "knwon": 2 })"));
+        int known = 0;
+        root.read("known", known);
+        expect_config_error([&] { root.finish(); }, "'knwon' 是未知字段");
+    }
+
+    // 文件级错误
+    expect_config_error([&] { utils::ConfigNode::load_file(tmp.missing()); }, "配置文件不存在");
+    expect_config_error([&] { utils::ConfigNode::load_file(tmp.write("")); }, "解析配置文件失败");
+    expect_config_error(
+        [&] { utils::ConfigNode::load_file(tmp.write(R"({ "a": 1, )")); }, "解析配置文件失败");
+    expect_config_error(
+        [&] { utils::ConfigNode::load_file(tmp.write("[1, 2]")); }, "顶层必须为 JSON 对象");
+}
+
+// validator.json / mapper.json 配置模块与 AdapterNode：配置非法时在构造期抛异常，节点启动即失败
+TEST(KukaArcTechAdapterTest, ConfigLoadingFailsFast) {
+    TempConfigDir tmp("kuka_cfg_failfast");
+    const auto validator_error = [&](const std::string &content, const std::string &needle) {
+        const std::string path = tmp.write(content);
+        expect_config_error([&] { load_validator_config(path); }, needle);
+    };
+    const auto mapper_error = [&](const std::string &content, const std::string &needle) {
+        const std::string path = tmp.write(content);
+        expect_config_error([&] { load_mapper_config(path); }, needle);
+    };
+
+    // 1. 仓库内默认配置可加载；同一份 vali_config 可同时交给 JobValidator 与 StaticChecker
+    const vali_config shared = load_validator_config(validator_config_path());
+    EXPECT_EQ(shared.wdat_allowlist.count("WDAT_DEMO_01"), 1u);
+    EXPECT_NO_THROW({
+        JobValidator v(shared);
+        StaticChecker c(shared);
+    });
+    EXPECT_NO_THROW(load_mapper_config(mapper_config_path()));
+    // 部分覆盖：未给出的字段保留默认值
+    const vali_config partial = load_validator_config(tmp.write(R"({ "max_tool_id": 8 })"));
+    EXPECT_EQ(partial.max_tool_id, 8);
+    EXPECT_EQ(partial.max_base_id, vali_config{}.max_base_id);
+
+    // 2. 便捷构造函数（按路径）同样 fail-fast
+    expect_config_error([&] { JobValidator v(tmp.missing()); }, "配置文件不存在");
+    expect_config_error([&] { StaticChecker c(tmp.missing()); }, "配置文件不存在");
+    expect_config_error([&] { SemanticMapper m(tmp.missing()); }, "配置文件不存在");
+
+    // 3. validator.json：未知字段与类型错误
+    validator_error(R"({ "max_tool": 16 })", "'max_tool' 是未知字段");
+    validator_error(R"({ "max_tool_id": "16" })", "'max_tool_id'");
+    validator_error(R"({ "max_seam_id": -1 })", "'max_seam_id'");
+    validator_error(R"({ "expected_joint_count": 6.5 })", "'expected_joint_count'");
+    validator_error(R"({ "max_lin_speed_m_s": "fast" })", "'max_lin_speed_m_s' 应为有限数值");
+    validator_error(R"({ "wdat_allowlist": ["WDAT_DEMO_01", 3] })", "'wdat_allowlist[1]'");
+    validator_error(R"({ "wdat_allowlist": "WDAT_DEMO_01" })", "'wdat_allowlist' 应为数组");
+
+    // 4. validator.json：取值不合理
+    validator_error(R"({ "max_lin_speed_m_s": 0 })", "'max_lin_speed_m_s' 必须大于 0");
+    validator_error(R"({ "max_joint_velocity_rad_s": -1.0 })", "'max_joint_velocity_rad_s'");
+    validator_error(R"({ "max_ptp_speed_percent": 150 })", "'max_ptp_speed_percent'");
+    validator_error(R"({ "min_x_mm": 100, "max_x_mm": -100 })", "'min_x_mm' 必须小于 max_x_mm");
+    validator_error(R"({ "max_z_mm": -2000 })", "'min_z_mm' 必须小于 max_z_mm");
+    validator_error(R"({ "min_joint_rad": 1.0, "max_joint_rad": 1.0 })", "'min_joint_rad'");
+    validator_error(R"({ "min_weld_path_points": 5, "max_weld_path_points": 3 })",
+                    "'min_weld_path_points' 不能大于");
+    validator_error(R"({ "min_weld_path_points": 0 })", "'min_weld_path_points' 必须大于 0");
+    validator_error(R"({ "expected_joint_count": 13 })", "'expected_joint_count'");
+    validator_error(R"({ "max_program_name_length": 0 })", "'max_program_name_length'");
+    validator_error(R"({ "max_tool_id": -1 })", "'max_tool_id' 不能为负数");
+    validator_error(R"({ "max_seam_id": 0 })", "'max_seam_id' 必须大于 0");
+    validator_error(R"({ "allowed_measure_channels": [""] })", "不能包含空字符串");
+
+    // 5. mapper.json：未知字段、类型错误与非法映射项
+    mapper_error(R"({ "tool_map": {} })", "'tool_map' 是未知字段");
+    mapper_error(R"({ "program_name_prefix": 1 })", "'program_name_prefix' 应为字符串");
+    mapper_error(R"({ "default_seam_id": "1" })", "'default_seam_id'");
+    mapper_error(R"({ "max_program_name_length": 0 })", "'max_program_name_length'");
+    mapper_error(R"({ "tool_id_map": [1] })", "'tool_id_map' 应为对象");
+    mapper_error(R"({ "tool_id_map": { "welding_torch_01": "1" } })",
+                 "'tool_id_map.welding_torch_01'");
+    mapper_error(R"({ "frame_id_map": { "base": -1 } })", "'frame_id_map.base' 编号不能为负数");
+    mapper_error(R"({ "frame_id_map": { "": 0 } })", "存在空键名");
+    mapper_error(R"({ "recipe_wdat_map": { "WELD_PROGRAM_01": "" } })",
+                 "'recipe_wdat_map.WELD_PROGRAM_01' 的 WDAT 名不能为空");
+
+    // 6. mapper.json：joint_axis_map 非法目标轴与大小写冲突
+    mapper_error(R"({ "joint_axis_map": { "j1": "A7" } })", "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(R"({ "joint_axis_map": { "j1": 7 } })", "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(R"({ "joint_axis_map": { "j1": true } })", "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(R"({ "joint_axis_map": { "": "A1" } })", "关节名不能为空");
+    mapper_error(R"({ "joint_axis_map": { "J1": "A1", "j1": "A2" } })", "仅大小写不同");
+    mapper_error(R"({ "joint_axis_map": [] })", "'joint_axis_map' 应为对象");
+    const MapperConfig axes = load_mapper_config(
+        tmp.write(R"({ "joint_axis_map": { "_comment": "说明", "J1": "A1", "j1": "a1", "j2": 2 } })"));
+    EXPECT_EQ(axes.joint_axis_map.size(), 2u);
+    EXPECT_EQ(axes.joint_axis_map.at("j1"), "A1");
+    EXPECT_EQ(axes.joint_axis_map.at("j2"), "A2");
+
+    // 7. AdapterNode：配置非法时节点构造期直接失败
+    struct RclcppSession {
+        bool initialized_here{false};
+        RclcppSession() {
+            if (!rclcpp::ok()) {
+                rclcpp::init(0, nullptr);
+                initialized_here = true;
+            }
+        }
+        ~RclcppSession() {
+            if (initialized_here && rclcpp::ok()) {
+                rclcpp::shutdown();
+            }
+        }
+    } session;
+    rclcpp::NodeOptions opts;
+    opts.append_parameter_override("transport_mode", "mock");
+    opts.append_parameter_override("templates_dir", templates_root_path());
+    opts.append_parameter_override("debug_dir", "");
+    {
+        rclcpp::NodeOptions bad_validator_opts = opts;
+        bad_validator_opts.append_parameter_override(
+            "validator_config_path", tmp.write(R"({ "max_lin_sped_m_s": 1.0 })"));
+        expect_config_error(
+            [&] { std::make_shared<AdapterNode>(bad_validator_opts); }, "'max_lin_sped_m_s'");
+    }
+    {
+        rclcpp::NodeOptions bad_mapper_opts = opts;
+        bad_mapper_opts.append_parameter_override("mapper_config_path", tmp.missing());
+        expect_config_error([&] { std::make_shared<AdapterNode>(bad_mapper_opts); }, "配置文件不存在");
+    }
 }
 
 // 通信边界对外状态枚举纯转换与 ProgramExecutor / result_json 对外契约单测

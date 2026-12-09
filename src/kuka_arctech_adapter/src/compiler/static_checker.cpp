@@ -3,14 +3,11 @@
 // 校验通过后计算 SHA-256 摘要并组装 artifact_manifest.json。
 
 #include "compiler/static_checker.h"
-#include "frontend/job_validator.h"
 #include "utils/krl_utils.h"
-#include "utils/package_path.h"
 #include "utils/sha256.h"
 
 #include <algorithm>
 #include <cctype>
-#include <filesystem>
 #include <sstream>
 #include <utility>
 
@@ -89,25 +86,15 @@ std::string last_non_empty_line(const std::string &content) {
 
 }  // namespace
 
-StaticChecker::StaticChecker() {
-    load_config(
-        utils::resolve_package_share_path(std::filesystem::path("config") / "validator.json")
-            .string());
-}
+StaticChecker::StaticChecker(const vali_config &config)
+    : max_program_name_length_(config.max_program_name_length),
+      wdat_allowlist_(config.wdat_allowlist) {}
 
-StaticChecker::StaticChecker(const std::string &validator_config_path) {
-    load_config(validator_config_path);
-}
+StaticChecker::StaticChecker()
+    : StaticChecker(load_validator_config(default_validator_config_path())) {}
 
-void StaticChecker::load_config(const std::string &config_path) {
-    vali_config cfg;
-    cfg.max_program_name_length = max_program_name_length_;
-    cfg.wdat_allowlist = wdat_allowlist_;
-    if (load_validator_config(config_path, cfg, false)) {
-        max_program_name_length_ = cfg.max_program_name_length;
-        wdat_allowlist_ = std::move(cfg.wdat_allowlist);
-    }
-}
+StaticChecker::StaticChecker(const std::string &validator_config_path)
+    : StaticChecker(load_validator_config(validator_config_path)) {}
 
 bool StaticChecker::is_wdat_allowed(
     const std::string &wdat,

@@ -9,11 +9,15 @@
 
 #include "common/error_code.h"
 #include "common/job_ir.h"
+#include "config/validator_config.h"
 #include "runtime/krc_transport.h"
 
 // 规格书第 8 节：KRL 程序包静态校验 + SHA-256 摘要 + artifact_manifest.json 生成
 class StaticChecker {
 public:
+    // 与 JobValidator 共用 validator.json 的配置（程序名长度上限、WDAT 白名单）；
+    // 按路径构造只是便捷写法，配置非法时抛 utils::ConfigError
+    explicit StaticChecker(const vali_config &config);
     StaticChecker();
     explicit StaticChecker(const std::string &validator_config_path);
 
@@ -28,14 +32,13 @@ public:
     static std::string sha256_hex(const std::string &data);
 
 private:
-    void load_config(const std::string &config_path);
     bool is_wdat_allowed(
         const std::string &wdat,
         const ProgramPackage &pkg,
         std::string &error_message) const;
 
-    std::size_t max_program_name_length_{24};
-    std::unordered_set<std::string> wdat_allowlist_{"WDAT_DEMO_01", "WDAT_DEMO_02"};
+    std::size_t max_program_name_length_;
+    std::unordered_set<std::string> wdat_allowlist_;
 };
 
 #endif  // STATIC_CHECKER_H

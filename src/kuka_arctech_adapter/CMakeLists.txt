@@ -11,6 +11,8 @@ find_package(rclcpp_components REQUIRED)
 
 add_library(adapter_node_component SHARED
   src/adapter_node.cpp
+  src/config/mapper_config.cpp
+  src/config/validator_config.cpp
   src/frontend/job_validator.cpp
   src/frontend/semantic_mapper.cpp
   src/compiler/static_checker.cpp
@@ -20,6 +22,7 @@ add_library(adapter_node_component SHARED
   src/runtime/mock_krc_transport.cpp
   src/runtime/program_executor.cpp
   src/utils/debug_recorder.cpp
+  src/utils/json_config.cpp
   src/utils/krl_utils.cpp
   src/utils/package_path.cpp
   src/utils/pose_conversion.cpp

@@ -116,7 +116,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 | 问题 | 位置 | 说明 |
 | --- | --- | --- |
 | 焊缝编号没有写进可执行的 KRL | [straight_weld/golden.src:9](../src/kuka_arctech_adapter/templates/kss8_arctech38/straight_weld/golden.src#L9)、`render_step_krl(const ArcStartStep &)`（[template_engine.cpp:272-282](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L272-L282)） | `SEAM_ID` 只出现在注释里。`Arc_On(1, AS_WDATn, ...)` 中的 `n` 是本程序内 WDAT 的序号，不是焊缝编号。控制器拿不到编号，也就不会发给 PLC |
-| 编号没有来源 | [semantic_mapper.cpp:545-546](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L545-L546)、`config/mapper.json` 的 `default_seam_id` | A 组 V2.10 契约中 WLD-015 只有 `start_profile_id` 和 `lease_ms`，没有焊缝编号字段。映射时总是填入默认值 1，因此 [job_validator.cpp:385](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L385) 对实焊 `seam_id == 0` 的检查不会触发 |
+| 编号没有来源 | [semantic_mapper.cpp:440-441](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L440-L441)、`config/mapper.json` 的 `default_seam_id` | A 组 V2.10 契约中 WLD-015 只有 `start_profile_id` 和 `lease_ms`，没有焊缝编号字段。映射时总是填入默认值 1，因此 [job_validator.cpp:379](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L379) 对实焊 `seam_id == 0` 的检查不会触发 |
 | 许可由 Adapter 自己批准 | [program_executor.cpp:455](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L455) | 手册中批准许可的是 PLC。执行器在 ROS 侧调用 `set_seam_permission(seam_id, true)`，而且和 KRL 执行进度不同步（见 3.2），起弧前实际没有把关 |
 
 处理决定：暂时保留 `seam_id`、`IKrcTransport::set_seam_permission`、错误码 `KA_SEAM_PERMISSION_TIMEOUT` 和单测 KA-T07。Mock 下握手总是成功，Manual 下总是拒绝，对现有行为没有影响；非 Mock 模式下未验证的实焊模板会被拦截，不会下发到控制器。Mock 结果里的"焊缝许可已授予"不代表这个功能可用。
@@ -130,7 +130,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 现状：工艺状态只在单个 Goal 内有效。
 
-- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（`JobValidator::validate_sequence()`，[job_validator.cpp:269-302](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L269-L302)）。
+- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（`JobValidator::validate_sequence()`，[job_validator.cpp:263-296](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L263-L296)）。
 - 执行器在每个 Goal 结束时把状态置为 `IDLE`/`ARC_OFF`，不在 Goal 之间保留配方、电弧和焊缝许可。
 
 因此，如果 A 组把配方选择、起弧、路径跟随、收弧分别作为独立 Goal 下发，当前会被校验拒绝。
@@ -145,7 +145,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ### 3.6 执行约束与结果契约尚未参与判定
 
-`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:590-616](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L590-L616)），再写进调试记录。执行器和结果生成都不读取它们。
+`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:485-511](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L485-L511)），再写进调试记录。执行器和结果生成都不读取它们。
 
 | 字段 | 当前用途 | 尚未落实 |
 | --- | --- | --- |

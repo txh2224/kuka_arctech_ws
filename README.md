@@ -19,12 +19,15 @@ kuka_arctech_ws/
 │   │   └── srv/StopBackendJob.srv              #   紧急/主动停止服务
 │   │
 │   ├── kuka_arctech_adapter/                   # [核心层] B 组 KUKA ArcTech 适配器包
-│   │   ├── include/ & src/                     #   仅顶层保留节点入口，其余按 5 个子目录分层组织
+│   │   ├── include/ & src/                     #   仅顶层保留节点入口，其余按 6 个子目录分层组织
 │   │   │   ├── adapter_node.*                  #     [顶层入口] ROS 2 组件节点：单作业互斥槽位、状态广播、停机锁槽恢复
 │   │   │   ├── common/                         #     [公共定义] 仅头文件：无上层依赖的数据契约与常量
 │   │   │   │   ├── error_code.h                #       11 个内部 KA_* 错误码枚举，及到对外 B_* 错误码的映射
 │   │   │   │   ├── job_ir.h                    #       内部中间表示 (KukaArcTechJobIR) 与各步载荷结构
 │   │   │   │   └── status_constants.h          #       程序状态/电弧状态/步骤终态/Action 终态字符串常量
+│   │   │   ├── config/                         #     [配置模块] 每个配置文件一个结构体 + 加载函数，配置非法时节点启动失败
+│   │   │   │   ├── validator_config.*          #       vali_config 结构体、validator.json 加载与取值合理性检查
+│   │   │   │   └── mapper_config.*             #       MapperConfig 结构体、mapper.json 加载与 joint_axis_map 轴名检查
 │   │   │   ├── frontend/                       #     [前端解析] 输入校验与语义映射
 │   │   │   │   ├── job_validator.*             #       双阶段校验器：Goal 外层校验 + IR 限位/轴名/时序/白名单校验
 │   │   │   │   └── semantic_mapper.*           #       语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR
@@ -38,6 +41,7 @@ kuka_arctech_ws/
 │   │   │   │   ├── mock_krc_transport.*        #       Mock 仿真后端（联调与故障注入单测）
 │   │   │   │   └── manual_krc_transport.*      #       Manual 人工兜底后端（原子落盘导出至 output/）
 │   │   │   └── utils/                          #     [通用工具] 无业务状态算法与旁路诊断库
+│   │   │       ├── json_config.*               #       与业务无关的 JSON 配置严格读取：类型检查、多级键、未知字段报错
 │   │   │       ├── krl_utils.*                 #       KRL 程序名/轴名/枚举校验、注释换行清洗、CRLF 与数值格式化
 │   │   │       ├── package_path.*              #       ROS 2 包 share 目录与本地路径回退解析
 │   │   │       ├── pose_conversion.*           #       ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
@@ -56,7 +60,7 @@ kuka_arctech_ws/
 │   │   │   ├── dry_run_motion/                 #     已验证纯运动/空跑黄金模板 (verified_on_krc: true)
 │   │   │   └── straight_weld/                  #     实焊草稿模板 (Arc_On/Arc_Off + *_WDAT，verified_on_krc: false)
 │   │   ├── launch/kuka_arctech_adapter.launch.py
-│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件（21 个用例，含 KA-T01 ~ KA-T09）
+│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件（23 个用例，含 KA-T01 ~ KA-T09）
 │   │
 │   └── sim_A/                                  # [测试端] 模拟 A 组客户端包（详见 src/sim_A/README.md）
 │       ├── config/*.json                       #   8 组单步/多步预设作业样例
@@ -165,10 +169,11 @@ flowchart TB
 | --- | --- | --- | --- | --- |
 | **顶层节点入口** | `AdapterNode` (`adapter_node.*`) | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、200ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
 | **公共定义 (`common/`)** | `error_code` / `job_ir` / `status_constants` | — | 标准 `ErrorCode`、`KukaArcTechJobIR`、状态字符串常量 | 纯头文件契约定义，无上层业务依赖 |
-| **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) 限位、速度阈值、`seam_id` 上限与白名单，并在校验阶段提前检查 `ROB-010` 关节轴名映射 |
-| **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 读取 [`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
+| **配置模块 (`config/`)** | `load_validator_config` / `load_mapper_config` | 配置文件路径 | `vali_config` / `MapperConfig` | 基于 `utils::ConfigNode` 严格读取；文件缺失、解析失败、类型错误、未知字段或取值不合理时抛 `utils::ConfigError`，节点构造失败退出 |
+| **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 使用 `vali_config`（[`validator.json`](src/kuka_arctech_adapter/config/validator.json) 的限位、速度阈值、`seam_id` 上限与白名单），并在校验阶段提前检查 `ROB-010` 关节轴名映射 |
+| **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 使用 `MapperConfig`（[`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)）；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
 | **编译检查 (`compiler/`)** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
-| **编译检查 (`compiler/`)** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 复用 `load_validator_config` 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) `wdat_allowlist`；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
+| **编译检查 (`compiler/`)** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 与 `JobValidator` 共用节点加载的同一份 `vali_config`（`wdat_allowlist`、程序名长度上限）；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
 | **运行传输 (`runtime/`)** | `ProgramExecutor` | `KukaArcTechJobIR` + 可选 `ProgramPackage` + `stop_requested` 原子标志 | `ExecutionResult`（终态、错误码、完整 N 条 `step_results`） | 独占调用 `IKrcTransport` 的部署/启停/焊缝握手接口；调用 `utils::result_json` 构造逐步证据 |
 | **运行传输 (`runtime/`)** | `IKrcTransport` | 部署包、启停命令、`seam_id` 许可请求 | `DeployResult` / `CommandResult` / `SeamHandshakeResult` | `MockKrcTransport`（仿真执行）与 `ManualKrcTransport`（`.tmp` + `rename` 原子导出至 `output/`） |
 | **通用工具 (`utils/`)** | `utils/*` | 位姿结构体、字节流、执行步骤、ROS 通信事件 | 欧拉角/四元数、SHA-256 字符串、JSON 文本、`debug/*.jsonl` | 纯算法或独立后台日志队列，不反向耦合前端或执行状态机 |
@@ -252,8 +257,8 @@ ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=
 | `status_period_ms` | `200` | `BackendStatus` 状态广播周期（毫秒，默认 200ms / 5 Hz） |
 | `idle_prompt_period_ms` | `500` | 空闲等待上游任务时的终端单行循环提示周期（毫秒，设为 `<=0` 可关闭） |
 | `templates_dir` | `""` | 自定义黄金模板目录覆盖路径（为空时默认使用安装目录下的 `share/templates`） |
-| `validator_config_path` | `""` | 自定义 `validator.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/validator.json`） |
-| `mapper_config_path` | `""` | 自定义 `mapper.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/mapper.json`） |
+| `validator_config_path` | `""` | 自定义 `validator.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/validator.json`）；配置非法时节点启动失败 |
+| `mapper_config_path` | `""` | 自定义 `mapper.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/mapper.json`）；配置非法时节点启动失败 |
 | `recipes_config_path` | `""` | 自定义 `weld_recipes.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/weld_recipes.json`） |
 | `debug_dir` | `debug` | 全链路 JSONL 调试记录目录（传入空字符串 `""` 可关闭记录） |
 

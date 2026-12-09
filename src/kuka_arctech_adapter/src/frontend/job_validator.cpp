@@ -1,18 +1,12 @@
-// 本文件实现 JobValidator：读取 config/validator.json 阈值与白名单配置，
+// 本文件实现 JobValidator：依据 validator.json 的阈值与白名单配置（由 config/validator_config 加载），
 // 完成外层 Goal 基础校验、IR 运动/工艺参数范围校验以及焊接指令成对时序校验。
 
 #include "frontend/job_validator.h"
 #include "utils/krl_utils.h"
-#include "utils/package_path.h"
 
 #include <cmath>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
 #include <utility>
 #include <variant>
-
-#include <nlohmann/json.hpp>
 
 //有些数据需要从string中解析出来以后才能判断是否合法,下面这个函数是检查一些基本字段是否合法的函数,如果不合法就返回错误码,并且把错误信息写入error_message中
 ErrorCode JobValidator::validate(
@@ -430,120 +424,4 @@ ErrorCode JobValidator::validate_step_payload(
         }
     };
     return std::visit(StepValidateVisitor{*this, error_message}, payload);
-}
-
-namespace {
-
-void read_optional_size(const nlohmann::json &doc, const char *key, std::size_t &target) {
-    if (doc.contains(key) && doc.at(key).is_number_unsigned()) {
-        target = doc.at(key).get<std::size_t>();
-    }
-}
-
-void read_optional_uint32(const nlohmann::json &doc, const char *key, uint32_t &target) {
-    if (doc.contains(key) && doc.at(key).is_number_unsigned()) {
-        target = doc.at(key).get<uint32_t>();
-    }
-}
-
-void read_optional_int(const nlohmann::json &doc, const char *key, int &target) {
-    if (doc.contains(key) && doc.at(key).is_number_integer()) {
-        target = doc.at(key).get<int>();
-    }
-}
-
-void read_optional_double(const nlohmann::json &doc, const char *key, double &target) {
-    if (doc.contains(key) && doc.at(key).is_number()) {
-        target = doc.at(key).get<double>();
-    }
-}
-
-void read_optional_string_set(
-    const nlohmann::json &doc,
-    const char *key,
-    std::unordered_set<std::string> &target) {
-    if (doc.contains(key) && doc.at(key).is_array()) {
-        target.clear();
-        for (const auto &item : doc.at(key)) {
-            if (item.is_string()) {
-                target.insert(item.get<std::string>());
-            }
-        }
-    }
-}
-
-}  // namespace
-
-bool load_validator_config(
-    const std::string &config_path,
-    vali_config &config,
-    bool warn_on_error) {
-    if (!std::filesystem::exists(config_path)) {
-        if (warn_on_error) {
-            std::cerr << "[JobValidator] 未找到配置文件，使用默认参数："
-                      << config_path << std::endl;
-        }
-        return false;
-    }
-
-    std::ifstream ifs(config_path);
-    if (!ifs.is_open()) {
-        if (warn_on_error) {
-            std::cerr << "[JobValidator] 无法打开配置文件，使用默认参数："
-                      << config_path << std::endl;
-        }
-        return false;
-    }
-
-    try {
-        // 开启 ignore_comments=true，同时兼容 _comment_* 字段与 // 注释
-        nlohmann::json j = nlohmann::json::parse(ifs, nullptr, true, true);
-
-        read_optional_size(j, "max_program_name_length", config.max_program_name_length);
-        read_optional_int(j, "max_tool_id", config.max_tool_id);
-        read_optional_int(j, "max_base_id", config.max_base_id);
-        read_optional_uint32(j, "max_seam_id", config.max_seam_id);
-        read_optional_size(j, "min_weld_path_points", config.min_weld_path_points);
-        read_optional_size(j, "max_weld_path_points", config.max_weld_path_points);
-        read_optional_size(j, "expected_joint_count", config.expected_joint_count);
-
-        read_optional_double(j, "max_ptp_speed_percent", config.max_ptp_speed_percent);
-        read_optional_double(j, "max_joint_velocity_rad_s", config.max_joint_velocity_rad_s);
-        read_optional_double(j, "max_joint_acceleration_rad_s2", config.max_joint_acceleration_rad_s2);
-        read_optional_double(j, "max_lin_speed_m_s", config.max_lin_speed_m_s);
-        read_optional_double(j, "max_lin_acceleration_m_s2", config.max_lin_acceleration_m_s2);
-        read_optional_double(j, "max_weld_speed_m_s", config.max_weld_speed_m_s);
-
-        read_optional_double(j, "min_joint_rad", config.min_joint_rad);
-        read_optional_double(j, "max_joint_rad", config.max_joint_rad);
-        read_optional_double(j, "min_x_mm", config.min_x_mm);
-        read_optional_double(j, "max_x_mm", config.max_x_mm);
-        read_optional_double(j, "min_y_mm", config.min_y_mm);
-        read_optional_double(j, "max_y_mm", config.max_y_mm);
-        read_optional_double(j, "min_z_mm", config.min_z_mm);
-        read_optional_double(j, "max_z_mm", config.max_z_mm);
-        read_optional_double(j, "min_angle_deg", config.min_angle_deg);
-        read_optional_double(j, "max_angle_deg", config.max_angle_deg);
-
-        read_optional_string_set(j, "wdat_allowlist", config.wdat_allowlist);
-        read_optional_string_set(j, "allowed_measure_channels", config.allowed_measure_channels);
-        return true;
-    } catch (const std::exception &e) {
-        if (warn_on_error) {
-            std::cerr << "[JobValidator] 解析配置文件失败，保留默认参数："
-                      << e.what() << std::endl;
-        }
-        return false;
-    }
-}
-
-//读取配置文件，覆盖默认参数，可能以后上真机调试时才知道一些范围
-void JobValidator::read_config() {
-    read_config(
-        utils::resolve_package_share_path(std::filesystem::path("config") / "validator.json")
-            .string());
-}
-
-void JobValidator::read_config(const std::string &config_path) {
-    load_validator_config(config_path, config_, true);
 }
