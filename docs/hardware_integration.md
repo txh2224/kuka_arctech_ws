@@ -1,6 +1,6 @@
 # 真机接入清单：模拟数据与待实现项
 
-本文列出 `kuka_arctech_adapter` 中尚未接入真实设备的部分，供上真机调试时逐项替换。代码位置以 2026-12-01 的代码结构为准，行号可能随后续修改漂移，以函数名为准。
+本文列出 `kuka_arctech_adapter` 中尚未接入真实设备的部分，供上真机调试时逐项替换。代码位置以 2026-12-09 的代码结构为准，行号可能随后续修改漂移，以函数名为准。
 
 ## 1. 现状总览
 
@@ -15,17 +15,17 @@
 
 Manual 模式下三个层面的状态是不同的字段，不要混淆：
 
-| 层面 | 字段 | Manual 导出成功后的值 |
-| --- | --- | --- |
-| Adapter 运行状态 | `/adapter/kuka_arctech/status` 的 `program_state` | `WAITING_OPERATOR`（`ManualKrcTransport::deploy` 设置） |
-| Action 终态 | action 状态、`result.success`、`result.error_code` | `ABORTED`、`false`、`KA_PROGRAM_START_FAILED` |
-| 步骤状态 | `result_json.step_results[].state` | `SKIPPED`，同时 `evidence.adapter_state` 为 `WAITING_OPERATOR` |
+| 层面 | 字段 | Manual 导出成功后的对外值 | 内部值 |
+| --- | --- | --- | --- |
+| Adapter 运行状态 | `/adapter/kuka_arctech/status` 的 `program_state` | `UNKNOWN` | `WAITING_OPERATOR`（`ManualKrcTransport::deploy` 设置，`utils::to_wire_program_state` 映射为 `UNKNOWN`） |
+| Action 终态 | action 状态、`result.success`、`result.error_code` | `ABORTED`、`false`、`B_EXECUTION_FAILED` | `KA_PROGRAM_START_FAILED`，写在 `evidence.backend_error_code` |
+| 步骤状态 | `result_json.step_results[].state` | `NOT_EXECUTED`，`evidence.not_started` 为 `true` | `SKIPPED`，`evidence.adapter_state` 为 `WAITING_OPERATOR` |
 
-`result_json` 顶层另有 `export_dir`、`execution_completed: false`、`manual_handoff_required: true`（[program_executor.cpp:340-366](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L340-L366)）。只读查询作业（全部为 WLD-024）在 Manual 模式下直接以 `KA_KRC_UNREACHABLE` 失败，不导出文件。
+`result_json` 顶层另有 `export_dir`、`execution_completed: false`、`manual_handoff_required: true`（[`ProgramExecutor::execute_manual_export()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L328)）。只读查询作业（全部为 WLD-024）在 Manual 模式下直接以 `KA_KRC_UNREACHABLE`（对外 `B_PRECONDITION_FAILED`）失败，不导出文件。
 
 ## 2. `step_results` 中的模拟字段
 
-Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src/kuka_arctech_adapter/src/utils/result_json.cpp#L199) 根据 IR 中的**目标值**生成，与控制器无关。接入真机时，这张表就是需要从真实数据重新构造的字段清单。
+Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src/kuka_arctech_adapter/src/utils/result_json.cpp#L214) 根据 IR 中的**目标值**生成，与控制器无关。接入真机时，这张表就是需要从真实数据重新构造的字段清单。
 
 | 指令 | 字段 | 当前实现 | 真实数据来源 |
 | --- | --- | --- | --- |
@@ -70,14 +70,14 @@ Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src
 
 ### 3.2 步骤完成是靠计时，不是靠控制器反馈
 
-[`ProgramExecutor::execute_online_program()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L370) 在 `start_program()` 之后逐步遍历 IR，并通过 [`wait_mock_step_completion()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L508) 按 `step_delay_ms_` 模拟每步执行时长（默认 50 ms，见 [program_executor.h:102](../src/kuka_arctech_adapter/include/runtime/program_executor.h#L102)）。到达模拟完成时间并通过停止和超时检查后，调用 `make_mock_step_json` 标记成功（[program_executor.cpp:499](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L499)）。
+[`ProgramExecutor::execute_online_program()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L383) 在 `start_program()` 之后逐步遍历 IR，并通过 [`wait_mock_step_completion()`](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L517) 按 `step_delay_ms_` 模拟每步执行时长（默认 50 ms，见 [program_executor.h:94](../src/kuka_arctech_adapter/include/runtime/program_executor.h#L94)）。到达模拟完成时间并通过停止和超时检查后，调用 `make_mock_step_json` 标记成功（[program_executor.cpp:508](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L508)）。
 
 真机上，KRC 会一次性运行整个 `.src`，Adapter 需要知道程序当前执行到哪一步。可选做法：
 
 - 在每步运动前后生成写全局变量或输出位的 KRL 语句（例如写一个步骤计数变量），Adapter 轮询这个值。这需要同步修改模板引擎和静态检查的白名单。
 - 读取程序指针（当前行号），再与生成时记录的“步骤到行号”映射表对照。
 
-Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止时间。每次唤醒先检查停止和超时，再判断步骤是否完成。同一时刻达到两者时判为超时。`timeout_ms=0` 表示不设截止时间。接入真机进度轮询时，需一并迁移超时检查。
+Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止时间。每次唤醒先检查停止和超时，再判断步骤是否完成。同一时刻达到两者时判为超时。代码中 `timeout_ms=0` 表示不设截止时间，但 A 组 V2.10 规格书 5.2 节要求 `timeout_ms` 必须大于 0，validator 目前不拒绝 0，需要补上。接入真机进度轮询时，需一并迁移超时检查。
 
 计时起点在故障检查、焊缝许可握手和执行进度反馈之后。握手耗时是否应计入 `timeout_ms`，仍需与 A 组确认。
 
@@ -85,7 +85,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 当前成功执行路径仅支持 Mock 模拟结果，尚未建立真实观测数据到 Result 的生成路径。
 
-执行器已有强类型模式保护：[program_executor.cpp:189](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L189) 对 `TransportMode::MOCK`、`TransportMode::MANUAL` 以外的模式直接以 `KA_PROGRAM_START_FAILED` 失败，Manual 模式在 `execute_manual_export()` 导出后提前返回（见第 1 节）。因此 `make_mock_step_json` 的两处调用（[:262](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L262) 只读查询路径，[:499](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L499) 运动路径）实际只有 Mock 能走到，目前不存在 Verified 模式返回伪造数据的问题。
+执行器已有强类型模式保护：[program_executor.cpp:204](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L204) 对 `TransportMode::MOCK`、`TransportMode::MANUAL` 以外的模式直接以 `KA_PROGRAM_START_FAILED` 失败，Manual 模式在 `execute_manual_export()` 导出后提前返回（见第 1 节）。因此 `make_mock_step_json` 的两处调用（[:276](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L276) 只读查询路径，[:508](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L508) 运动路径）实际只有 Mock 能走到，目前不存在 Verified 模式返回伪造数据的问题。
 
 接入 Verified 模式时：
 
@@ -95,23 +95,42 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ### 3.4 运行状态由执行器写入，不是从控制器读取
 
-执行器通过 `set_runtime_state()` 主动设置 `RUNNING`/`WELDING`/`IDLE`（例如 [program_executor.cpp:502](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L502)），`/adapter/kuka_arctech/status` 发布的就是这个值。接入真机后，`program_state` 和 `weld_state` 应以控制器回读为准，`set_runtime_state` 在 Verified 实现中应为空操作（接口注释已有此约定）。
+执行器通过 `set_runtime_state()` 主动设置 `RUNNING`/`WELDING`/`IDLE`（例如 [program_executor.cpp:486](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L486)），`/adapter/kuka_arctech/status` 发布的就是这个值。接入真机后，`program_state` 和 `weld_state` 应以控制器回读为准，`set_runtime_state` 在 Verified 实现中应为空操作（接口注释已有此约定）。
 
 ### 3.5 焊接安全相关逻辑不完整
 
 | 问题 | 位置 | 说明 |
 | --- | --- | --- |
 | 焊缝许可是模拟握手 | `MockKrcTransport::set_seam_permission` | Mock 直接授予；Manual 一律拒绝 |
-| 焊缝许可从不收回 | [program_executor.cpp:446](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L446) 是唯一调用，参数固定为 `true` | 收弧、失败、取消后都没有调用 `set_seam_permission(seam_id, false)` |
+| 焊缝许可从不收回 | [program_executor.cpp:455](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L455) 是唯一调用，参数固定为 `true` | 收弧、失败、取消后都没有调用 `set_seam_permission(seam_id, false)` |
 | `lease_ms` 只做了校验，没有执行 | `job_validator.cpp` 只检查非零 | 没有租约计时，到期也不会自动收弧或停机 |
-| 故障只在每步开始前检查 | [program_executor.cpp:429](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L429) | 步骤执行中发生的故障要等到下一步才会发现 |
+| 故障只在每步开始前检查 | [program_executor.cpp:438](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L438) | 步骤执行中发生的故障要等到下一步才会发现 |
 | 停机结果是模拟的 | `MockKrcTransport::stop_program` | 真机需回读程序状态，确认已停止后才返回成功 |
+
+#### `seam_id` 与 PLC 焊缝许可（暂时保留，待现场确认）
+
+来源：B 组规格书第 6、7、9、10 节要求 IR 和 `straight_weld` 模板带 `seam_id`，并通过 `set_seam_permission` 桥接 PLC 焊缝许可。依据是 ArcTech Advanced 3.8 手册 2.10 节"通过 PLC 开通焊缝许可（选项）"：机器人执行到 ARC ON 时把焊缝编号发给 PLC，PLC 发回同一编号后程序才继续执行。焊缝编号在 ARC ON 行指令的"焊缝数据"选项窗口中设置（手册 8.5 节），前提是 WorkVisual 中激活了该选项并配置了焊缝编号的输入输出。
+
+当前实现与这个机制不符：
+
+| 问题 | 位置 | 说明 |
+| --- | --- | --- |
+| 焊缝编号没有写进可执行的 KRL | [straight_weld/golden.src:9](../src/kuka_arctech_adapter/templates/kss8_arctech38/straight_weld/golden.src#L9)、`render_step_krl(const ArcStartStep &)`（[template_engine.cpp:272-282](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L272-L282)） | `SEAM_ID` 只出现在注释里。`Arc_On(1, AS_WDATn, ...)` 中的 `n` 是本程序内 WDAT 的序号，不是焊缝编号。控制器拿不到编号，也就不会发给 PLC |
+| 编号没有来源 | [semantic_mapper.cpp:545-546](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L545-L546)、`config/mapper.json` 的 `default_seam_id` | A 组 V2.10 契约中 WLD-015 只有 `start_profile_id` 和 `lease_ms`，没有焊缝编号字段。映射时总是填入默认值 1，因此 [job_validator.cpp:385](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L385) 对实焊 `seam_id == 0` 的检查不会触发 |
+| 许可由 Adapter 自己批准 | [program_executor.cpp:455](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L455) | 手册中批准许可的是 PLC。执行器在 ROS 侧调用 `set_seam_permission(seam_id, true)`，而且和 KRL 执行进度不同步（见 3.2），起弧前实际没有把关 |
+
+处理决定：暂时保留 `seam_id`、`IKrcTransport::set_seam_permission`、错误码 `KA_SEAM_PERMISSION_TIMEOUT` 和单测 KA-T07。Mock 下握手总是成功，Manual 下总是拒绝，对现有行为没有影响；非 Mock 模式下未验证的实焊模板会被拦截，不会下发到控制器。Mock 结果里的"焊缝许可已授予"不代表这个功能可用。
+
+接入 Verified 之前，先在 WorkVisual 工程中确认"通过 PLC 开通焊缝许可"选项是否激活。从同事的样例 `Weld_RobotA/B.src` 看，现场两台机器人用普通的 `$IN`/`$OUT` 和 `WAIT FOR` 协调，没有使用焊缝编号，这个选项很可能未激活。确认后按以下方式处理：
+
+- 未激活：通过配置关闭握手路径，删除 `default_seam_id` 默认值，validator 不再要求 `seam_id`。
+- 已激活：焊缝编号写入 ARC ON 的焊缝数据，由 B 组配置决定（例如按 `start_profile_id` 或工位映射），不依赖 A 组传入。许可由 PLC 批准，Adapter 只回读握手状态做桥接，不能自己授予。焊缝编号的 I/O 地址必须来自 WorkVisual 工程或现场配置（B 组规格书第 10 节），不得写死在代码中。
 
 #### 跨 Goal 的工艺状态（A/B 协议待确认）
 
 现状：工艺状态只在单个 Goal 内有效。
 
-- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（[job_validator.cpp:243-277](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L243-L277)）。
+- validator 要求同一 Goal 内配方选择（WLD-003）在起弧之前，起弧与收弧成对出现（`JobValidator::validate_sequence()`，[job_validator.cpp:269-302](../src/kuka_arctech_adapter/src/frontend/job_validator.cpp#L269-L302)）。
 - 执行器在每个 Goal 结束时把状态置为 `IDLE`/`ARC_OFF`，不在 Goal 之间保留配方、电弧和焊缝许可。
 
 因此，如果 A 组把配方选择、起弧、路径跟随、收弧分别作为独立 Goal 下发，当前会被校验拒绝。
@@ -126,7 +145,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 ### 3.6 执行约束与结果契约尚未参与判定
 
-`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:515-536](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L515-L536)），再写进调试记录。执行器和结果生成都不读取它们。
+`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:590-616](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L590-L616)），再写进调试记录。执行器和结果生成都不读取它们。
 
 | 字段 | 当前用途 | 尚未落实 |
 | --- | --- | --- |
@@ -141,7 +160,9 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 3. 误差在 `constraint_json` 的容差之内。
 4. 观测数据的时间不早于 `max_state_age_ms`。
 
-任一条件不满足，都返回失败。需要与 A 组确认：遇到未知的 `completion_condition`、`policy_id` 或不兼容的 `contract_version` 时，是拒绝作业还是忽略。
+任一条件不满足，都返回失败。
+
+遇到不支持的契约时怎么处理，A 组 V2.10 规格书 5.3 节已经给出答案：不支持的 `contract_version` 必须拒绝；`policy_id` 由 B 组核对，必要时拒绝；B 组无法落实的约束不能用于真实执行。当前代码这三项都没有检查。V2.10 的外部轴作业使用 `contract_version` 1.1.0 并在参数中带 `external_axes`，由于版本不做检查、未知字段也不拒绝，这类作业目前会被当成六轴作业接受，外部轴目标被丢弃。
 
 ## 4. Mock 模式可注入的故障
 
@@ -164,7 +185,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 | 优先级 | 问题 | 位置 | 建议 |
 | --- | --- | --- | --- |
-| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp:148-150、189-190、205](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L148-L205) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
+| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp:147-149、193-194、209](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L147-L209) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
 | 低（换行防注入已收敛） | 写入 KRL 注释与元信息占位符的字符串已通过 `utils::sanitize_krl_comment_field()` 替换 `\r` / `\n` 为空格，防止折行注入可执行代码；但尚未限制非 ASCII 或 `{`、`}` 字符 | `template_engine.cpp`、[krl_utils.cpp](../src/kuka_arctech_adapter/src/utils/krl_utils.cpp) | 若现场 KSS 对注释字符集或花括号敏感，可在 `JobValidator` 中进一步限制为可打印 ASCII 并禁止 `{`、`}` |
 | 高（待确认） | 只含 ROB-011/015 的作业第一条运动是 SLIN，真机上可能触发 BCO 运行 | 模板中去掉了真机导出里的 `SPTP XHOME` | 先确认 KSS 的 BCO 要求、程序启动时的起始姿态和启动条件，再决定处理方式。**不能直接在程序首尾加 HOME**：A 组的指令序列未必要求回 HOME，自行增加运动会改变执行轨迹，并可能引入新的碰撞风险。可讨论的方向包括由 A 组在序列开头给出 ROB-010，或由 validator 拒绝不满足启动条件的作业 |
 | 高（待研究） | ROB-015 路径点之间没有圆滑过渡，每点都会精确暂停，实焊时可能影响焊缝连续性 | `render_step_krl(const FollowPathStep &)` 生成的 `SLIN` 没有 `C_SPL` | `C_SPL` 或 `SPLINE ... ENDSPLINE` 可以研究，但**不能直接套用**：圆滑过渡会让实际路径偏离路径点，而 A 组规定了 `max_path_deviation_m`（`sim_A/config/job_8steps_demo.json` 中 ROB-015 为 0.002 m，ROB-011 为 0.001 m）。需要同时权衡焊接连续性和路径精度，例如按偏差上限限制圆滑距离，并用真实轨迹采样（3.1）验证偏差。LDAT 里照抄的 `APO_DIST 500`（mm）在没有 `C_SPL` 时不生效，一旦启用圆滑必须按偏差上限重新设定 |
@@ -181,5 +202,5 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 2. 确定数据链路，扩充 `IKrcTransport`（3.1），实现 `VerifiedKrcTransport` 的探活、部署、启停和状态回读。
 3. 改造执行器：用控制器进度替代计时（3.2），建立真实观测数据到 Result 的路径并保留现有模式保护（3.3），状态改为从控制器读取（3.4），让约束和结果契约参与成功判定（3.6）。
 4. 有了真实轨迹采样后，评估 ROB-015 圆滑过渡在 `max_path_deviation_m` 内是否可行。
-5. 与 A 组确认是否拆分 Goal 下发工艺步骤（3.5）。然后接入焊接链路：焊缝许可的授予与收回、`lease_ms` 租约、过程量采集（3.5）。
+5. 与 A 组确认是否拆分 Goal 下发工艺步骤（3.5），并在现场确认是否激活 PLC 焊缝许可选项（3.5 `seam_id` 小节）。然后接入焊接链路：焊缝许可的授予与收回、`lease_ms` 租约、过程量采集（3.5）。
 6. 在真实 KRC 示教器上核对并验证 `straight_weld`（`1.1-draft`）及 `config/weld_recipes.json` 工艺参数结构（实焊阻断项），验证通过后将 `verified_on_krc` 置为 `true`，再做实焊验收（KA-T10 ~ KA-T12）。

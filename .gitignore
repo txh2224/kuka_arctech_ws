@@ -41,6 +41,7 @@ build.ninja
 *.dll
 *.exe
 *.zip
+*.xlsx
 # Local tooling and editor files
 .cache/
 .vscode/

@@ -22,7 +22,7 @@ kuka_arctech_ws/
 │   │   ├── include/ & src/                     #   仅顶层保留节点入口，其余按 5 个子目录分层组织
 │   │   │   ├── adapter_node.*                  #     [顶层入口] ROS 2 组件节点：单作业互斥槽位、状态广播、停机锁槽恢复
 │   │   │   ├── common/                         #     [公共定义] 仅头文件：无上层依赖的数据契约与常量
-│   │   │   │   ├── error_code.h                #       11 个标准 KA_* 错误码枚举与转换
+│   │   │   │   ├── error_code.h                #       11 个内部 KA_* 错误码枚举，及到对外 B_* 错误码的映射
 │   │   │   │   ├── job_ir.h                    #       内部中间表示 (KukaArcTechJobIR) 与各步载荷结构
 │   │   │   │   └── status_constants.h          #       程序状态/电弧状态/步骤终态/Action 终态字符串常量
 │   │   │   ├── frontend/                       #     [前端解析] 输入校验与语义映射
@@ -56,13 +56,14 @@ kuka_arctech_ws/
 │   │   │   ├── dry_run_motion/                 #     已验证纯运动/空跑黄金模板 (verified_on_krc: true)
 │   │   │   └── straight_weld/                  #     实焊草稿模板 (Arc_On/Arc_Off + *_WDAT，verified_on_krc: false)
 │   │   ├── launch/kuka_arctech_adapter.launch.py
-│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件 (KA-T01 ~ KA-T09)
+│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件（21 个用例，含 KA-T01 ~ KA-T09）
 │   │
 │   └── sim_A/                                  # [测试端] 模拟 A 组客户端包（详见 src/sim_A/README.md）
 │       ├── config/*.json                       #   8 组单步/多步预设作业样例
 │       ├── include/ & src/sim_a_node.*         #   SimANode Action Client 组件节点
 │       └── launch/sim_a.launch.py
 │
+├── docs/hardware_integration.md                # 真机接入清单：模拟数据、待实现项与上真机前要修的问题
 ├── output/                                     # [运行期生成] Manual 模式导出的 .src/.dat/manifest (gitignored)
 └── debug/                                      # [运行期生成] DebugRecorder 记录的 JSONL 通信日志 (gitignored)
 ```
@@ -82,7 +83,7 @@ flowchart TB
     subgraph Contract["ROS 2 冻结通信契约 (atomic_adapter_interfaces)"]
         Act["Action: /adapter/kuka_arctech/execute_job<br/>(ExecuteBackendJob)"]
         Srv["Service: /adapter/kuka_arctech/stop_job<br/>(StopBackendJob)"]
-        Top["Topic: /adapter/kuka_arctech/status<br/>(BackendStatus, 2Hz)"]
+        Top["Topic: /adapter/kuka_arctech/status<br/>(BackendStatus, 默认 5Hz)"]
     end
 
     SimA -->|"发送 Goal / Cancel"| Act
@@ -299,23 +300,25 @@ jq -c 'select(.job_id == "job_mock_002" or .current_job_id == "job_mock_002")' d
 
 ## 六、标准错误码与当前里程碑
 
-### 1. 错误码定义（`ExecuteBackendJob.Result.error_code`）
+### 1. 错误码定义
 
-成功时为空字符串 `""`，失败时严格使用以下 11 个标准错误码：
+内部控制流使用 11 个 `KA_*` 错误码（[error_code.h](src/kuka_arctech_adapter/include/common/error_code.h)）。在 ROS 2 通信边界，`ExecuteBackendJob.Result.error_code` 和 `result_json.step_results[].error_code` 统一映射为 A 组契约规定的 `B_*` 错误码，原始 `KA_*` 码保留在 `result_json` 顶层及逐步 `evidence.backend_error_code` 中。成功时 `error_code` 为空字符串 `""`，作业被取消时为 `B_CANCELLED`。
 
-| 错误码 | 触发场景 |
-| --- | --- |
-| `KA_JOB_INVALID` | Goal 字段缺失、JSON 格式非法、限位超界、指令时序非法或无法映射到 KUKA IR |
-| `KA_TEMPLATE_NOT_FOUND` | 找不到匹配目标版本或工艺类型的黄金模板 |
-| `KA_TEMPLATE_RENDER_FAILED` | 模板渲染失败（如存在未声明占位符或展开异常） |
-| `KA_STATIC_CHECK_FAILED` | 生成的 KRL 未通过静态检查，或在非 Mock 模式下命中未验证模板安全门 |
-| `KA_KRC_UNREACHABLE` | 无法连接或探测 KRC（含 Manual 模式执行纯在线查询） |
-| `KA_DEPLOY_FAILED` | 程序包部署或本地导出失败 |
-| `KA_PROGRAM_START_FAILED` | 控制器选程序/启动失败，或 Manual 模式导出后等待人工在示教器启动 |
-| `KA_SEAM_PERMISSION_TIMEOUT` | 等待 PLC 焊缝许可握手超时或授予的 `seam_id` 不匹配 |
-| `KA_ARCTECH_FAULT` | ArcTech 焊接过程故障（保留控制器原始故障证据） |
-| `KA_PROGRAM_TIMEOUT` | 单步或作业运行超过 `timeout_ms` 并已触发停机 |
-| `KA_STOP_FAILED` | 停机未获确认，自动锁定作业槽位并持续上报故障，需人工确认或调用 `stop_job` 重试解锁 |
+| 内部错误码 | 对外错误码 | 触发场景 |
+| --- | --- | --- |
+| `KA_JOB_INVALID` | `B_INVALID_INSTRUCTION` | Goal 字段缺失、JSON 格式非法、限位超界、指令时序非法或无法映射到 KUKA IR |
+| `KA_TEMPLATE_NOT_FOUND` | `B_UNSUPPORTED_CONTRACT` | 找不到匹配目标版本或工艺类型的黄金模板 |
+| `KA_TEMPLATE_RENDER_FAILED` | `B_EXECUTION_FAILED` | 模板渲染失败（如存在未声明占位符或展开异常） |
+| `KA_STATIC_CHECK_FAILED` | `B_SAFETY_DENIED` | 生成的 KRL 未通过静态检查，或在非 Mock 模式下命中未验证模板安全门 |
+| `KA_KRC_UNREACHABLE` | `B_PRECONDITION_FAILED` | 无法连接或探测 KRC（含 Manual 模式执行纯在线查询） |
+| `KA_DEPLOY_FAILED` | `B_EXECUTION_FAILED` | 程序包部署或本地导出失败 |
+| `KA_PROGRAM_START_FAILED` | `B_EXECUTION_FAILED` | 控制器选程序/启动失败，或 Manual 模式导出后等待人工在示教器启动 |
+| `KA_SEAM_PERMISSION_TIMEOUT` | `B_PRECONDITION_FAILED` | 等待 PLC 焊缝许可握手超时或授予的 `seam_id` 不匹配 |
+| `KA_ARCTECH_FAULT` | `B_DEVICE_FAULT` | ArcTech 焊接过程故障（保留控制器原始故障证据） |
+| `KA_PROGRAM_TIMEOUT` | `B_TIMEOUT` | 单步或作业运行超过 `timeout_ms` 并已触发停机 |
+| `KA_STOP_FAILED` | `B_DEVICE_FAULT` | 停机未获确认，自动锁定作业槽位并持续上报故障，需人工确认或调用 `stop_job` 重试解锁 |
+
+`BackendStatus.fault_code` 不经过这层映射：锁槽期间广播的是内部码 `KA_STOP_FAILED`。
 
 ### 2. 当前进度
 
