@@ -5,6 +5,7 @@
 // 对外暴露作业执行 Action、停机 Service 和状态广播 Topic，并串联整个编译执行流水线。
 
 #include "common/error_code.h"
+#include "common/status_constants.h"
 #include "compiler/static_checker.h"
 #include "compiler/template_engine.h"
 #include "frontend/job_validator.h"
@@ -75,19 +76,22 @@ private:
     ExecutionOutcome run_job_pipeline(
         active_job &job,
         const std::shared_ptr<ExecuteGoalHandle> &goal_handle,
-        ExecuteBackendJob::Result &result);
+        ExecuteBackendJob::Result &result,
+        ErrorCode &out_internal_error);
 
     ExecutionOutcome reject_job(
         const ExecuteBackendJob::Goal &goal,
         ErrorCode err,
         const std::string &error_message,
-        ExecuteBackendJob::Result &result);
+        ExecuteBackendJob::Result &result,
+        ErrorCode &out_internal_error);
 
     ExecutionOutcome apply_execution_result(
         const ExecuteBackendJob::Goal &goal,
         const ExecutionResult &exec_res,
         const char *summary_label,
-        ExecuteBackendJob::Result &result);
+        ExecuteBackendJob::Result &result,
+        ErrorCode &out_internal_error);
 
     // 创建被拒绝的结果JSON
     std::string make_rejected_result_json(

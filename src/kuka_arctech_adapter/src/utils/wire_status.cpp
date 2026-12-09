@@ -4,7 +4,6 @@
 #include "utils/wire_status.h"
 
 #include "common/status_constants.h"
-#include "runtime/krc_transport.h"
 
 namespace utils {
 

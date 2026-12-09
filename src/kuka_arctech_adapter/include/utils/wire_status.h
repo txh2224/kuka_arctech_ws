@@ -7,8 +7,6 @@
 #include <cstdint>
 #include <string>
 
-#include "runtime/program_executor.h"
-
 namespace utils {
 
 // BackendStatus.program_state 对外冻结枚举（对齐 V2.9 6.6）

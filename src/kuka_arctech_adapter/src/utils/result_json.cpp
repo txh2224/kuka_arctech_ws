@@ -9,7 +9,6 @@
 #include <nlohmann/json.hpp>
 
 #include "common/status_constants.h"
-#include "runtime/krc_transport.h"
 #include "utils/pose_conversion.h"
 #include "utils/time_utils.h"
 #include "utils/wire_status.h"
@@ -39,7 +38,7 @@ nlohmann::json make_evidence_json(const std::string &mode, bool dry_run) {
     return evidence;
 }
 
-// 统一逐步结果的公共字段，并在序列化边界完成内部步骤状态到对外枚举及 not_started 证据的转换。
+// 统一逐步结果的公共字段，并在序列化边界完成内部步骤状态/错误码到对外冻结枚举及证据字段的转换。
 nlohmann::json make_step_result_json(
     uint32_t index,
     const std::string &instance_id,
@@ -55,13 +54,16 @@ nlohmann::json make_step_result_json(
     } else if (wire_state != wire_step_state::kSucceeded && !evidence.contains("not_started")) {
         evidence["not_started"] = false;
     }
+    if (code != ErrorCode::OK) {
+        evidence["backend_error_code"] = to_error_code_string(code);
+    }
     return nlohmann::json{
         {"index", index},
         {"instance_id", instance_id},
         {"instruction_id", instruction_id},
         {"state", wire_state},
         {"payload", std::move(payload)},
-        {"error_code", to_error_code_string(code)},
+        {"error_code", to_wire_error_code_string(code)},
         {"message", message},
         {"evidence", std::move(evidence)},
     };
@@ -245,6 +247,9 @@ std::string make_rejected_result_json(
     ErrorCode code,
     const std::string &message) {
     auto result = make_job_result_json(goal.job_id, goal.trace_id, mode, goal.dry_run);
+    if (code != ErrorCode::OK) {
+        result["evidence"]["backend_error_code"] = to_error_code_string(code);
+    }
     auto &steps = result["step_results"];
     // 同一次作业拒绝产生的所有跳过记录共用拒绝时刻。
     const std::string observed_at = utc_now_iso8601();

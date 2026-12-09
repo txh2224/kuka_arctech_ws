@@ -112,8 +112,11 @@ struct ProgramExecutor::ExecutionSession {
         ErrorCode code,
         const std::string &msg,
         const std::string &raw_evidence = "") {
+        if (code != ErrorCode::OK) {
+            result_doc["evidence"]["backend_error_code"] = to_error_code_string(code);
+        }
         if (!raw_evidence.empty()) {
-            result_doc["evidence"] = {{"raw", raw_evidence}};
+            result_doc["evidence"]["raw"] = raw_evidence;
         }
         exec_res.outcome = ExecutionOutcome::FAILED;
         exec_res.error_code = code;

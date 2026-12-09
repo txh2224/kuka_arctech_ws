@@ -625,10 +625,14 @@ TEST(KukaArcTechAdapterTest, StepTimeoutCrossedDuringFinalWaitTriggersStop) {
 
     const auto doc = nlohmann::json::parse(result.result_json);
     EXPECT_TRUE(doc.at("stop_confirmed").get<bool>());
+    EXPECT_EQ(doc.at("evidence").at("backend_error_code").get<std::string>(), "KA_PROGRAM_TIMEOUT");
     const auto &steps = doc.at("step_results");
     ASSERT_EQ(steps.size(), 2u);
     EXPECT_EQ(steps[0].at("state").get<std::string>(), "FAILED");
-    EXPECT_EQ(steps[0].at("error_code").get<std::string>(), "KA_PROGRAM_TIMEOUT");
+    EXPECT_EQ(steps[0].at("error_code").get<std::string>(), "B_TIMEOUT");
+    EXPECT_EQ(
+        steps[0].at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_PROGRAM_TIMEOUT");
     EXPECT_EQ(steps[1].at("instance_id").get<std::string>(), "inst_remaining");
     EXPECT_EQ(steps[1].at("state").get<std::string>(), "NOT_EXECUTED");
     EXPECT_TRUE(steps[1].at("evidence").at("not_started").get<bool>());
@@ -1049,9 +1053,15 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     EXPECT_FALSE(fault_doc.at("stop_confirmed").get<bool>());
     ASSERT_EQ(fault_doc.at("step_results").size(), 2u);
     EXPECT_EQ(fault_doc.at("step_results")[0].at("state").get<std::string>(), "FAILED");
-    EXPECT_EQ(fault_doc.at("step_results")[0].at("error_code").get<std::string>(), "KA_STOP_FAILED");
+    EXPECT_EQ(fault_doc.at("step_results")[0].at("error_code").get<std::string>(), "B_DEVICE_FAULT");
+    EXPECT_EQ(
+        fault_doc.at("step_results")[0].at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_STOP_FAILED");
     EXPECT_EQ(fault_doc.at("step_results")[1].at("state").get<std::string>(), "NOT_EXECUTED");
     EXPECT_TRUE(fault_doc.at("step_results")[1].at("evidence").at("not_started").get<bool>());
+    EXPECT_EQ(
+        fault_doc.at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_STOP_FAILED");
     const std::string raw_ev = fault_doc.at("evidence").at("raw").get<std::string>();
     EXPECT_NE(raw_ev.find("ARC_10134"), std::string::npos);
     EXPECT_NE(raw_ev.find("stop_failed="), std::string::npos);
@@ -1076,9 +1086,15 @@ TEST(KukaArcTechAdapterTest, StepFailureStopFailedNormalization) {
     const auto seam_doc = nlohmann::json::parse(seam_res.result_json);
     EXPECT_FALSE(seam_doc.at("stop_confirmed").get<bool>());
     ASSERT_EQ(seam_doc.at("step_results").size(), 3u);
-    EXPECT_EQ(seam_doc.at("step_results")[1].at("error_code").get<std::string>(), "KA_STOP_FAILED");
+    EXPECT_EQ(seam_doc.at("step_results")[1].at("error_code").get<std::string>(), "B_DEVICE_FAULT");
+    EXPECT_EQ(
+        seam_doc.at("step_results")[1].at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_STOP_FAILED");
     EXPECT_EQ(seam_doc.at("step_results")[2].at("state").get<std::string>(), "NOT_EXECUTED");
     EXPECT_TRUE(seam_doc.at("step_results")[2].at("evidence").at("not_started").get<bool>());
+    EXPECT_EQ(
+        seam_doc.at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_STOP_FAILED");
     EXPECT_NE(
         seam_doc.at("evidence").at("raw").get<std::string>().find("seam_permission_denied"),
         std::string::npos);
@@ -1161,16 +1177,25 @@ TEST(KukaArcTechAdapterTest, AdapterNodePipelineEndToEnd) {
         return res_future.get();
     };
 
-    // 1. 外层字段非法（backend 不匹配）-> ABORTED + KA_JOB_INVALID + 全量 step_results
+    // 1. 外层字段非法（backend 不匹配）-> ABORTED + B_INVALID_INSTRUCTION + evidence 保留 KA_JOB_INVALID
     auto invalid_goal = make_goal("node_invalid_backend", true);
     invalid_goal.backend = "unsupported_backend";
     invalid_goal.instructions.push_back(make_joint_inst("inst_bad"));
     const auto invalid_res = send_and_wait(invalid_goal);
     EXPECT_EQ(invalid_res.code, rclcpp_action::ResultCode::ABORTED);
     EXPECT_FALSE(invalid_res.result->success);
-    EXPECT_EQ(invalid_res.result->error_code, "KA_JOB_INVALID");
+    EXPECT_EQ(invalid_res.result->error_code, "B_INVALID_INSTRUCTION");
+    const auto invalid_doc = nlohmann::json::parse(invalid_res.result->result_json);
     EXPECT_EQ(
-        nlohmann::json::parse(invalid_res.result->result_json).at("step_results").size(), 1u);
+        invalid_doc.at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_JOB_INVALID");
+    ASSERT_EQ(invalid_doc.at("step_results").size(), 1u);
+    EXPECT_EQ(
+        invalid_doc.at("step_results")[0].at("error_code").get<std::string>(),
+        "B_INVALID_INSTRUCTION");
+    EXPECT_EQ(
+        invalid_doc.at("step_results")[0].at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_JOB_INVALID");
 
     // 2. 纯只读测量查询作业（WLD-024）-> SUCCEEDED 且跳过模板渲染
     auto query_goal = make_goal("node_query_only", true);
@@ -1350,6 +1375,24 @@ TEST(KukaArcTechAdapterTest, AdapterNodeRelativeNamespaceSupport) {
     const auto wrapped = res_future.get();
     EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::SUCCEEDED);
     EXPECT_TRUE(wrapped.result->success);
+
+    // 验证取消作业时 Action Result 对外返回 B_CANCELLED，且步骤 error_code 保持空字符串
+    auto cancel_goal = make_goal("ns_robot1_cancel_job", true);
+    for (int idx = 0; idx < 10; ++idx) {
+        cancel_goal.instructions.push_back(make_joint_inst("inst_cancel_" + std::to_string(idx)));
+    }
+    auto cancel_gh_future = action_client->async_send_goal(cancel_goal);
+    ASSERT_EQ(cancel_gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto cancel_gh = cancel_gh_future.get();
+    ASSERT_NE(cancel_gh, nullptr);
+    auto cancel_req_future = action_client->async_cancel_goal(cancel_gh);
+    ASSERT_EQ(cancel_req_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    auto cancel_res_future = action_client->async_get_result(cancel_gh);
+    ASSERT_EQ(cancel_res_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto cancel_wrapped = cancel_res_future.get();
+    EXPECT_EQ(cancel_wrapped.code, rclcpp_action::ResultCode::CANCELED);
+    EXPECT_FALSE(cancel_wrapped.result->success);
+    EXPECT_EQ(cancel_wrapped.result->error_code, "B_CANCELLED");
 }
 
 // A2B-4 #1/#2：validator.json 最小路径点数/期望关节数、mapper.json 关节轴名映射及 JSON 注释支持单测
@@ -1570,6 +1613,24 @@ TEST(KukaArcTechAdapterTest, WireStatusBoundaryTranslationUnit) {
     EXPECT_STREQ(utils::to_wire_step_state(step_state::kSkipped), "NOT_EXECUTED");
     EXPECT_STREQ(utils::to_wire_step_state("GARBAGE"), "UNKNOWN");
 
+    // 4b. common/error_code.h 内部 KA_* 与对外 B_* 双层错误码映射校验
+    EXPECT_STREQ(to_error_code_string(ErrorCode::OK), "");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::OK), "");
+    EXPECT_STREQ(to_error_code_string(ErrorCode::KA_JOB_INVALID), "KA_JOB_INVALID");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_JOB_INVALID), "B_INVALID_INSTRUCTION");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_TEMPLATE_NOT_FOUND), "B_UNSUPPORTED_CONTRACT");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_TEMPLATE_RENDER_FAILED), "B_EXECUTION_FAILED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_STATIC_CHECK_FAILED), "B_SAFETY_DENIED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_KRC_UNREACHABLE), "B_PRECONDITION_FAILED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_DEPLOY_FAILED), "B_EXECUTION_FAILED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_PROGRAM_START_FAILED), "B_EXECUTION_FAILED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_SEAM_PERMISSION_TIMEOUT), "B_PRECONDITION_FAILED");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_ARCTECH_FAULT), "B_DEVICE_FAULT");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_PROGRAM_TIMEOUT), "B_TIMEOUT");
+    EXPECT_STREQ(to_wire_error_code_string(ErrorCode::KA_STOP_FAILED), "B_DEVICE_FAULT");
+    EXPECT_STREQ(wire_error_code::kCancelled, "B_CANCELLED");
+    EXPECT_STREQ(wire_error_code::kResultInvalid, "B_RESULT_INVALID");
+
     // 5. 前置拒绝 result_json 与启动前取消契约：唯一 CANCELLED + 尾随 NOT_EXECUTED + stop_confirmed
     auto goal = make_goal("wire_cancel_job", false);
     goal.instructions.push_back(make_joint_inst("inst_c1"));
@@ -1579,9 +1640,14 @@ TEST(KukaArcTechAdapterTest, WireStatusBoundaryTranslationUnit) {
     const auto rejected_doc = nlohmann::json::parse(utils::make_rejected_result_json(
         goal, "MANUAL", ErrorCode::KA_JOB_INVALID, "invalid job"));
     EXPECT_EQ(rejected_doc.at("mode").get<std::string>(), "REAL");
+    EXPECT_EQ(
+        rejected_doc.at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_JOB_INVALID");
     ASSERT_EQ(rejected_doc.at("step_results").size(), 3u);
     for (const auto &s : rejected_doc.at("step_results")) {
         EXPECT_EQ(s.at("state").get<std::string>(), "NOT_EXECUTED");
+        EXPECT_EQ(s.at("error_code").get<std::string>(), "B_INVALID_INSTRUCTION");
+        EXPECT_EQ(s.at("evidence").at("backend_error_code").get<std::string>(), "KA_JOB_INVALID");
         EXPECT_EQ(s.at("evidence").at("mode").get<std::string>(), "REAL");
         EXPECT_EQ(s.at("evidence").at("transport_mode").get<std::string>(), "MANUAL");
         EXPECT_FALSE(s.at("evidence").at("simulated").get<bool>());
@@ -1721,6 +1787,7 @@ TEST(KukaArcTechAdapterTest, AdapterNodeWireStatusBroadcastAndManualExportContra
     const auto wrapped = res_future.get();
     EXPECT_EQ(wrapped.code, rclcpp_action::ResultCode::ABORTED);
     EXPECT_FALSE(wrapped.result->success);
+    EXPECT_EQ(wrapped.result->error_code, "B_EXECUTION_FAILED");
 
     // artifact_manifest_json 包含完整摘要，而 result_json 对外输出 DRY_RUN + NOT_EXECUTED 并在 evidence 保留 transport_mode=MANUAL
     const auto manifest = nlohmann::json::parse(wrapped.result->artifact_manifest_json);
@@ -1729,8 +1796,15 @@ TEST(KukaArcTechAdapterTest, AdapterNodeWireStatusBroadcastAndManualExportContra
 
     const auto result_doc = nlohmann::json::parse(wrapped.result->result_json);
     EXPECT_EQ(result_doc.at("mode").get<std::string>(), "DRY_RUN");
+    EXPECT_EQ(
+        result_doc.at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_PROGRAM_START_FAILED");
     ASSERT_EQ(result_doc.at("step_results").size(), 2u);
     EXPECT_EQ(result_doc.at("step_results")[0].at("state").get<std::string>(), "NOT_EXECUTED");
+    EXPECT_EQ(result_doc.at("step_results")[0].at("error_code").get<std::string>(), "B_EXECUTION_FAILED");
+    EXPECT_EQ(
+        result_doc.at("step_results")[0].at("evidence").at("backend_error_code").get<std::string>(),
+        "KA_PROGRAM_START_FAILED");
     EXPECT_EQ(
         result_doc.at("step_results")[0].at("evidence").at("transport_mode").get<std::string>(),
         "MANUAL");

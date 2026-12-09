@@ -1,8 +1,8 @@
 #ifndef ERROR_CODE_H
 #define ERROR_CODE_H
 
-// 这个头文件定义了适配器内部统一使用的业务错误码枚举（ErrorCode）及其字符串转换函数，
-// 对齐 A/B 接口冻结契约中的 11 类 KA_* 错误码定义。
+// 这个头文件定义了适配器内部业务错误码枚举（ErrorCode）、A/B 边界对外契约错误码常量（wire_error_code）
+// 及对应的编译期字符串转换函数：内部控制流保持 11 类 KA_* 粒度，通信边界统一映射为 9 类 B_* 冻结码。
 
 #include <stdexcept>
 
@@ -22,7 +22,21 @@ enum class ErrorCode {
     KA_STOP_FAILED, // 停止未获确认，进入 UNKNOWN 或 FAILED 并提示人工检查
 };
 
-//写入 Action Result 前转换成规格书规定的字符串
+// A/B 跨组通信边界冻结对外错误码常量（对齐 V2.9 第 9 节 B_TO_RT 契约表）
+namespace wire_error_code {
+inline constexpr const char *kOk = "";
+inline constexpr const char *kInvalidInstruction = "B_INVALID_INSTRUCTION";
+inline constexpr const char *kUnsupportedContract = "B_UNSUPPORTED_CONTRACT";
+inline constexpr const char *kPreconditionFailed = "B_PRECONDITION_FAILED";
+inline constexpr const char *kSafetyDenied = "B_SAFETY_DENIED";
+inline constexpr const char *kDeviceFault = "B_DEVICE_FAULT";
+inline constexpr const char *kExecutionFailed = "B_EXECUTION_FAILED";
+inline constexpr const char *kTimeout = "B_TIMEOUT";
+inline constexpr const char *kCancelled = "B_CANCELLED";
+inline constexpr const char *kResultInvalid = "B_RESULT_INVALID";
+}  // namespace wire_error_code
+
+// 转换为 B 组内部领域错误码字符串（供日志、锁槽控制、BackendStatus.fault_code 与 evidence.backend_error_code 使用）
 constexpr const char *to_error_code_string(ErrorCode code) {
     switch (code) {
         case ErrorCode::OK:
@@ -49,6 +63,37 @@ constexpr const char *to_error_code_string(ErrorCode code) {
             return "KA_PROGRAM_TIMEOUT";
         case ErrorCode::KA_STOP_FAILED:
             return "KA_STOP_FAILED";
+    }
+    throw std::invalid_argument("未知的 Adapter 错误码。");
+}
+
+// 在 ROS 2 Action Result 与 result_json 边界将内部 ErrorCode 映射为 A 组冻结 B_* 错误码
+constexpr const char *to_wire_error_code_string(ErrorCode code) {
+    switch (code) {
+        case ErrorCode::OK:
+            return wire_error_code::kOk;
+        case ErrorCode::KA_JOB_INVALID:
+            return wire_error_code::kInvalidInstruction;
+        case ErrorCode::KA_TEMPLATE_NOT_FOUND:
+            return wire_error_code::kUnsupportedContract;
+        case ErrorCode::KA_TEMPLATE_RENDER_FAILED:
+            return wire_error_code::kExecutionFailed;
+        case ErrorCode::KA_STATIC_CHECK_FAILED:
+            return wire_error_code::kSafetyDenied;
+        case ErrorCode::KA_KRC_UNREACHABLE:
+            return wire_error_code::kPreconditionFailed;
+        case ErrorCode::KA_DEPLOY_FAILED:
+            return wire_error_code::kExecutionFailed;
+        case ErrorCode::KA_PROGRAM_START_FAILED:
+            return wire_error_code::kExecutionFailed;
+        case ErrorCode::KA_SEAM_PERMISSION_TIMEOUT:
+            return wire_error_code::kPreconditionFailed;
+        case ErrorCode::KA_ARCTECH_FAULT:
+            return wire_error_code::kDeviceFault;
+        case ErrorCode::KA_PROGRAM_TIMEOUT:
+            return wire_error_code::kTimeout;
+        case ErrorCode::KA_STOP_FAILED:
+            return wire_error_code::kDeviceFault;
     }
     throw std::invalid_argument("未知的 Adapter 错误码。");
 }

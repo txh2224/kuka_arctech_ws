@@ -185,11 +185,12 @@ void AdapterNode::execute_job(
     result->backend_job_id = "b_" + goal->job_id;
     result->artifact_manifest_json = "{}";
 
-    const ExecutionOutcome outcome = run_job_pipeline(*job, goal_handle, *result);
+    ErrorCode internal_error = ErrorCode::OK;
+    const ExecutionOutcome outcome =
+        run_job_pipeline(*job, goal_handle, *result, internal_error);
 
     // 在锁内原子提交终态标志；若停机未确认（KA_STOP_FAILED），保留任务槽禁止接新单，直到再次停机确认。
-    const bool stop_unconfirmed =
-        (result->error_code == to_error_code_string(ErrorCode::KA_STOP_FAILED));
+    const bool stop_unconfirmed = (internal_error == ErrorCode::KA_STOP_FAILED);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         job->terminal.store(true);
@@ -212,7 +213,9 @@ void AdapterNode::execute_job(
 ExecutionOutcome AdapterNode::run_job_pipeline(
     active_job &job,
     const std::shared_ptr<ExecuteGoalHandle> &goal_handle,
-    ExecuteBackendJob::Result &result) {
+    ExecuteBackendJob::Result &result,
+    ErrorCode &out_internal_error) {
+    out_internal_error = ErrorCode::OK;
     const auto goal = goal_handle->get_goal();
 
     //创建反馈回调函数，绑定当前任务的 Action Goal
@@ -232,20 +235,20 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
 
     //解析
     if (const auto err = job_validator_.validate(*goal, error_message); err != ErrorCode::OK) {
-        return reject_job(*goal, err, error_message, result);
+        return reject_job(*goal, err, error_message, result, out_internal_error);
     }
 
     //这里先把任务解析为IR
     KukaArcTechJobIR job_ir;
     if (const auto err = semantic_mapper_.map(*goal, job_ir, error_message);
         err != ErrorCode::OK) {
-        return reject_job(*goal, err, error_message, result);
+        return reject_job(*goal, err, error_message, result, out_internal_error);
     }
 
     //然后再检查IR是否合法
     if (const auto err = job_validator_.validate_ir(job_ir, error_message);
         err != ErrorCode::OK) {
-        return reject_job(*goal, err, error_message, result);
+        return reject_job(*goal, err, error_message, result, out_internal_error);
     }
 
     if (is_read_only_query_job(job_ir)) {
@@ -257,7 +260,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
             job.stop_requested,
             feedback_callback,
             nullptr);
-        return apply_execution_result(*goal, exec_res, "只读查询任务结束", result);
+        return apply_execution_result(*goal, exec_res, "只读查询任务结束", result, out_internal_error);
     }
 
     // 通过黄金模板生成 .src/.dat 并做静态校验和 manifest 生成
@@ -273,7 +276,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     ProgramPackage pkg;
     if (const auto err = template_engine_.render(job_ir, pkg, error_message);
         err != ErrorCode::OK) {
-        return reject_job(*goal, err, error_message, result);
+        return reject_job(*goal, err, error_message, result, out_internal_error);
     }
 
     const std::string mode =
@@ -281,7 +284,7 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
     if (const auto err =
             static_checker_.check_and_build_manifest(job_ir, mode, pkg, error_message);
         err != ErrorCode::OK) {
-        return reject_job(*goal, err, error_message, result);
+        return reject_job(*goal, err, error_message, result, out_internal_error);
     }
 
     //通过KRC Transport执行作业并收集逐步结果
@@ -290,16 +293,23 @@ ExecutionOutcome AdapterNode::run_job_pipeline(
         job.stop_requested,
         feedback_callback,
         &pkg);
-    return apply_execution_result(*goal, exec_res, "任务结束", result);
+    return apply_execution_result(*goal, exec_res, "任务结束", result, out_internal_error);
 }
 
 ExecutionOutcome AdapterNode::reject_job(
     const ExecuteBackendJob::Goal &goal,
     ErrorCode err,
     const std::string &error_message,
-    ExecuteBackendJob::Result &result) {
-    RCLCPP_ERROR(get_logger(), "%s", error_message.c_str());
-    result.error_code = to_error_code_string(err);
+    ExecuteBackendJob::Result &result,
+    ErrorCode &out_internal_error) {
+    out_internal_error = err;
+    result.error_code = to_wire_error_code_string(err);
+    RCLCPP_ERROR(
+        get_logger(),
+        "[%s -> %s] %s",
+        to_error_code_string(err),
+        result.error_code.c_str(),
+        error_message.c_str());
     result.message = error_message;
     result.result_json = make_rejected_result_json(goal, err, error_message);
     return ExecutionOutcome::FAILED;
@@ -309,22 +319,29 @@ ExecutionOutcome AdapterNode::apply_execution_result(
     const ExecuteBackendJob::Goal &goal,
     const ExecutionResult &exec_res,
     const char *summary_label,
-    ExecuteBackendJob::Result &result) {
+    ExecuteBackendJob::Result &result,
+    ErrorCode &out_internal_error) {
+    out_internal_error = exec_res.error_code;
     result.success = (exec_res.outcome == ExecutionOutcome::SUCCEEDED);
-    result.error_code = to_error_code_string(exec_res.error_code);
+    result.error_code =
+        (exec_res.outcome == ExecutionOutcome::CANCELED)
+            ? wire_error_code::kCancelled
+            : to_wire_error_code_string(exec_res.error_code);
     result.message = exec_res.message;
     result.backend_job_id = exec_res.backend_job_id;
     result.artifact_manifest_json = exec_res.artifact_manifest_json;
     result.result_json = exec_res.result_json;
 
+    const char *internal_code = to_error_code_string(exec_res.error_code);
     RCLCPP_INFO(
         get_logger(),
-        "%s%s: %s (success=%s, error_code=%s) %s%s",
+        "%s%s: %s (success=%s, error_code=%s, backend_code=%s) %s%s",
         outcome_color(exec_res.outcome),
         summary_label,
         goal.job_id.c_str(),
         result.success ? "true" : "false",
         result.error_code.empty() ? "NONE" : result.error_code.c_str(),
+        (internal_code[0] == '\0') ? "NONE" : internal_code,
         result.message.c_str(),
         terminal_color::kReset);
     return exec_res.outcome;
@@ -477,7 +494,7 @@ void AdapterNode::accepted_callback(std::shared_ptr<ExecuteGoalHandle> goal_hand
 
         auto result = std::make_shared<ExecuteBackendJob::Result>();
         result->success = false;
-        result->error_code = to_error_code_string(ErrorCode::KA_PROGRAM_START_FAILED);
+        result->error_code = to_wire_error_code_string(ErrorCode::KA_PROGRAM_START_FAILED);
         result->message = "当前任务不存在，无法执行。";
 
         finish_action(*goal_handle, result, ExecutionOutcome::FAILED);

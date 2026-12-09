@@ -66,25 +66,6 @@ struct KrcStatus {
     std::string message;
 };
 
-// 底层 KRC 传输模式枚举（避免业务层手敲字符串比对）
-enum class TransportMode {
-    MOCK,
-    MANUAL,
-    VERIFIED,
-};
-
-constexpr const char *to_transport_mode_string(TransportMode mode) {
-    switch (mode) {
-        case TransportMode::MOCK:
-            return "MOCK";
-        case TransportMode::MANUAL:
-            return "MANUAL";
-        case TransportMode::VERIFIED:
-            return "VERIFIED";
-    }
-    return "UNKNOWN";
-}
-
 // 规格书第 9 节：KRC 交互抽象接口（Mock / Manual / Verified 统一实现此接口）
 class IKrcTransport {
 public:

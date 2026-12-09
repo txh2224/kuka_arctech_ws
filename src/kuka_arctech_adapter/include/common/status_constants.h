@@ -1,8 +1,38 @@
 #ifndef STATUS_CONSTANTS_H
 #define STATUS_CONSTANTS_H
 
-// 这个头文件集中定义控制器程序状态、电弧状态、步骤终态与 Action 终态字符串常量，
-// 避免在传输层、执行器、节点与结果组装逻辑中散落手写字符串字面量。
+// 这个头文件集中定义控制器程序状态、电弧状态、步骤终态、Action 终态字符串常量，
+// 以及跨层共用的执行阶段（ExecutionStage）与底层传输模式（TransportMode）枚举。
+
+#include <cstdint>
+
+// Feedback.stage 约定（对齐 A/B 通信定义与规格书第 11 节）
+enum class ExecutionStage : uint8_t {
+    IDLE = 0,
+    VALIDATING = 1,
+    COMPILING = 2,
+    RUNNING = 3,
+    WELDING = 4,
+};
+
+// 底层 KRC 传输模式枚举（避免业务层与工具层手敲字符串或反向依赖 runtime）
+enum class TransportMode {
+    MOCK,
+    MANUAL,
+    VERIFIED,
+};
+
+constexpr const char *to_transport_mode_string(TransportMode mode) {
+    switch (mode) {
+        case TransportMode::MOCK:
+            return "MOCK";
+        case TransportMode::MANUAL:
+            return "MANUAL";
+        case TransportMode::VERIFIED:
+            return "VERIFIED";
+    }
+    return "UNKNOWN";
+}
 
 namespace program_state {
 inline constexpr const char *kIdle = "IDLE";

@@ -40,7 +40,7 @@ build.ninja
 *.dylib
 *.dll
 *.exe
-
+*.zip
 # Local tooling and editor files
 .cache/
 .vscode/

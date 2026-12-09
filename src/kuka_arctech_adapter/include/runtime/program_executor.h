@@ -12,16 +12,8 @@
 
 #include "common/error_code.h"
 #include "common/job_ir.h"
+#include "common/status_constants.h"
 #include "runtime/krc_transport.h"
-
-// Feedback.stage 约定（对齐 A/B 通信定义与规格书第 11 节）
-enum class ExecutionStage : uint8_t {
-    IDLE = 0,
-    VALIDATING = 1,
-    COMPILING = 2,
-    RUNNING = 3,
-    WELDING = 4,
-};
 
 enum class ExecutionOutcome {
     SUCCEEDED,
