@@ -135,6 +135,7 @@ private:
         StopBackendJob::Response &response);
 
     void publish_status();
+    void publish_idle_prompt();
 
     //成员变量
 
@@ -151,10 +152,13 @@ private:
     rclcpp::Publisher<BackendStatus>::SharedPtr status_pub_;
     rclcpp::Service<StopBackendJob>::SharedPtr stop_service_;
     rclcpp::TimerBase::SharedPtr status_timer_;
+    rclcpp::TimerBase::SharedPtr idle_prompt_timer_;
 
     std::mutex mutex_; //保护共享资源的互斥锁
 
     std::shared_ptr<active_job> current_job_; //当前正在执行的任务
+    bool waiting_line_active_{false}; //标记终端最后一行是否为单行等待提示
+    uint8_t waiting_dot_index_{0}; //单行等待提示的省略号轮询索引（0..2）
 
     std::thread job_thread_; //执行任务的线程
 };

@@ -14,15 +14,29 @@
 #include "utils/wire_status.h"
 
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <utility>
+
+#include <unistd.h>
 
 #include <rclcpp_components/register_node_macro.hpp>
 
 namespace {
 
 namespace terminal_color = utils::terminal_color;
+
+const char *idle_waiting_frame(uint8_t dot_index) {
+    switch (dot_index % 3U) {
+        case 0:
+            return "等待上游输出中.";
+        case 1:
+            return "等待上游输出中..";
+        default:
+            return "等待上游输出中...";
+    }
+}
 
 //一个个人的小喜好，我比较喜欢看一些花花绿绿的输出来区别信息类型
 const char *outcome_color(ExecutionOutcome outcome) {
@@ -131,6 +145,11 @@ AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
     );
 
     //创建状态广播话题与停止服务
+    const int64_t status_period_ms = declare_parameter<int64_t>("status_period_ms", 200);
+    if (status_period_ms <= 0) {
+        throw std::invalid_argument(
+            "非法参数 status_period_ms=" + std::to_string(status_period_ms) + "，必须大于 0。");
+    }
     status_pub_ = create_publisher<BackendStatus>("adapter/kuka_arctech/status", 10);
     stop_service_ = create_service<StopBackendJob>(
         "adapter/kuka_arctech/stop_job",
@@ -140,17 +159,26 @@ AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
             std::placeholders::_1,
             std::placeholders::_2));
     status_timer_ = create_wall_timer(
-        std::chrono::milliseconds(500),
+        std::chrono::milliseconds(status_period_ms),
         std::bind(&AdapterNode::publish_status, this));
+    const int64_t idle_prompt_period_ms =
+        declare_parameter<int64_t>("idle_prompt_period_ms", 500);
 
     const char *mode_color =
         (transport_->mode() == TransportMode::MANUAL) ? terminal_color::kMagenta : terminal_color::kGreen;
     RCLCPP_INFO(
         get_logger(),
-        "%sAdapterNode initialized (mode=%s).%s",
+        "%sAdapterNode initialized (mode=%s, status_period_ms=%lldms).%s",
         mode_color,
         transport_->mode_name().c_str(),
+        static_cast<long long>(status_period_ms),
         terminal_color::kReset);
+
+    if (idle_prompt_period_ms > 0 && ::isatty(STDERR_FILENO) != 0) {
+        idle_prompt_timer_ = create_wall_timer(
+            std::chrono::milliseconds(idle_prompt_period_ms),
+            std::bind(&AdapterNode::publish_idle_prompt, this));
+    }
 }
 
 AdapterNode::~AdapterNode() {
@@ -202,6 +230,8 @@ void AdapterNode::execute_job(
                 job->job_id.c_str());
         } else {
             current_job_.reset();
+            waiting_line_active_ = false;
+            waiting_dot_index_ = 0;
         }
     }
 
@@ -449,6 +479,8 @@ rclcpp_action::GoalResponse AdapterNode::goal_callback(
             }
         } else {
             current_job_ = std::make_shared<active_job>(uuid, goal->job_id);
+            waiting_line_active_ = false;
+            waiting_dot_index_ = 0;
             accepted = true;
         }
     }
@@ -488,6 +520,10 @@ void AdapterNode::accepted_callback(std::shared_ptr<ExecuteGoalHandle> goal_hand
     {
         std::lock_guard<std::mutex> lock(mutex_);
         job = current_job_;
+        if (!job) {
+            waiting_line_active_ = false;
+            waiting_dot_index_ = 0;
+        }
     }
     if (!job) {
         RCLCPP_ERROR(get_logger(), "当前任务不存在。");
@@ -569,6 +605,8 @@ void AdapterNode::handle_stop_job(
         std::lock_guard<std::mutex> lock(mutex_);
         if (current_job_ == job) {
             current_job_.reset();
+            waiting_line_active_ = false;
+            waiting_dot_index_ = 0;
         }
         response.accepted = true;
         response.message = "停机已确认，任务槽已释放。";
@@ -628,6 +666,36 @@ void AdapterNode::publish_status() {
     if (debug_recorder_) {
         debug_recorder_->record_status(msg);
     }
+}
+
+void AdapterNode::publish_idle_prompt() {
+    if (!rclcpp::ok()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (current_job_) {
+        return;
+    }
+    const char *frame = idle_waiting_frame(waiting_dot_index_);
+    waiting_dot_index_ = static_cast<uint8_t>((waiting_dot_index_ + 1U) % 3U);
+    if (waiting_line_active_) {
+        // 先清除 ros2 launch 当前行拼接的前缀，再上移一行原地覆盖上一帧等待提示
+        std::fprintf(
+            stderr,
+            "\r\033[2K\033[1A\033[2K\r%s%s%s\n",
+            terminal_color::kCyan,
+            frame,
+            terminal_color::kReset);
+    } else {
+        std::fprintf(
+            stderr,
+            "\r\033[2K%s%s%s\n",
+            terminal_color::kCyan,
+            frame,
+            terminal_color::kReset);
+        waiting_line_active_ = true;
+    }
+    std::fflush(stderr);
 }
 
 RCLCPP_COMPONENTS_REGISTER_NODE(AdapterNode)

@@ -9,6 +9,8 @@
 ```text
 kuka_arctech_ws/
 ├── build.sh                                    # 一键 colcon --symlink-install 构建脚本
+├── run_manual.sh                               # 一键启动 Manual 人工导出模式 Adapter 脚本
+├── run_sim_a.sh                                # 一键启动 sim_A 测试发单客户端脚本
 ├── src/
 │   ├── atomic_adapter_interfaces/              # [契约层] A/B 组冻结 ROS 2 通信接口定义
 │   │   ├── msg/AtomicInstruction.msg           #   单步原子指令消息
@@ -160,7 +162,7 @@ flowchart TB
 
 | 层级 | 模块 | 输入 | 输出 | 关键依赖 / 外部配置 |
 | --- | --- | --- | --- | --- |
-| **顶层节点入口** | `AdapterNode` (`adapter_node.*`) | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、500ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
+| **顶层节点入口** | `AdapterNode` (`adapter_node.*`) | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、200ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
 | **公共定义 (`common/`)** | `error_code` / `job_ir` / `status_constants` | — | 标准 `ErrorCode`、`KukaArcTechJobIR`、状态字符串常量 | 纯头文件契约定义，无上层业务依赖 |
 | **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 读取 [`validator.json`](src/kuka_arctech_adapter/config/validator.json) 限位、速度阈值、`seam_id` 上限与白名单，并在校验阶段提前检查 `ROB-010` 关节轴名映射 |
 | **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 读取 [`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
@@ -187,7 +189,7 @@ flowchart TB
 | 类型 | 名称（默认 `/` 命名空间） | 接口定义 | 说明 |
 | --- | --- | --- | --- |
 | Action | `/adapter/kuka_arctech/execute_job` | `atomic_adapter_interfaces/action/ExecuteBackendJob` | 提交单条或多步原子指令作业，回传实时 `Feedback`、`artifact_manifest_json` 与包含全量 N 条 `step_results[]` 的 `result_json` |
-| Topic | `/adapter/kuka_arctech/status` | `atomic_adapter_interfaces/msg/BackendStatus` | 500ms 周期发布控制器连接状态、当前运行模式、焊缝/电弧状态与故障码 |
+| Topic | `/adapter/kuka_arctech/status` | `atomic_adapter_interfaces/msg/BackendStatus` | 默认 200ms（5 Hz，可通过 `status_period_ms` 配置）周期发布控制器连接状态、当前运行模式、焊缝/电弧状态与故障码 |
 | Service | `/adapter/kuka_arctech/stop_job` | `atomic_adapter_interfaces/srv/StopBackendJob` | 请求停止指定作业；发生 `KA_STOP_FAILED` 锁槽时通过本服务重试停机恢复 |
 
 ### 2. 支持的 7 类原子指令
@@ -232,6 +234,8 @@ colcon test-result --all
 ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=mock
 
 # 方式 B：Manual 人工导出模式（校验通过后将 .src/.dat/manifest 原子导出到 output/）
+./run_manual.sh
+# 或通过 ros2 launch 启动：
 ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=manual
 ```
 
@@ -244,6 +248,8 @@ ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=
 | `log_level` | `info` | 日志级别（`debug` / `info` / `warn` / `error` / `fatal`） |
 | `transport_mode` | `mock` | 传输后端：`mock` 或 `manual`（`verified` 待现场控制器协议确认后接入） |
 | `manual_export_dir` | `output` | `manual` 模式下的程序包导出根目录 |
+| `status_period_ms` | `200` | `BackendStatus` 状态广播周期（毫秒，默认 200ms / 5 Hz） |
+| `idle_prompt_period_ms` | `500` | 空闲等待上游任务时的终端单行循环提示周期（毫秒，设为 `<=0` 可关闭） |
 | `templates_dir` | `""` | 自定义黄金模板目录覆盖路径（为空时默认使用安装目录下的 `share/templates`） |
 | `validator_config_path` | `""` | 自定义 `validator.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/validator.json`） |
 | `mapper_config_path` | `""` | 自定义 `mapper.json` 覆盖路径（为空时默认使用安装目录下的 `share/config/mapper.json`） |
@@ -256,16 +262,16 @@ ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=
 
 ```zsh
 # 默认发送 8 步空跑焊接联调作业 (job_8steps_demo.json)
-ros2 launch sim_A sim_a.launch.py
+./run_sim_a.sh
 
-# 发送 4 步矩形巡航多指令作业
-ros2 launch sim_A sim_a.launch.py job_file:=job_multi_motion_square.json
+# 直接传入预设文件名（或查看内置预设列表：./run_sim_a.sh --list）
+./run_sim_a.sh job_multi_motion_square.json
 
 # 发送纯 WLD-024 只读测量查询作业
-ros2 launch sim_A sim_a.launch.py job_file:=job_single_wld024.json
+./run_sim_a.sh job_single_wld024.json
 
 # 模拟执行中途取消（发送后 0.3 秒触发 Cancel）
-ros2 launch sim_A sim_a.launch.py job_file:=job_multi_motion_square.json cancel_after_sec:=0.3
+./run_sim_a.sh job_multi_motion_square.json cancel_after_sec:=0.3
 ```
 
 ### 3. 查看后端状态、调用停止服务与组件加载

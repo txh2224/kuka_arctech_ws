@@ -31,6 +31,16 @@ def generate_launch_description():
         default_value="output",
         description="Output directory for generated .src/.dat/manifest when transport_mode:=manual.",
     )
+    status_period_ms_arg = DeclareLaunchArgument(
+        "status_period_ms",
+        default_value="200",
+        description="BackendStatus broadcast period in milliseconds (default 200ms / 5 Hz).",
+    )
+    idle_prompt_period_ms_arg = DeclareLaunchArgument(
+        "idle_prompt_period_ms",
+        default_value="500",
+        description="Single-line terminal idle waiting prompt period in milliseconds (<=0 disables).",
+    )
     templates_dir_arg = DeclareLaunchArgument(
         "templates_dir",
         default_value="",
@@ -68,6 +78,8 @@ def generate_launch_description():
             {
                 "transport_mode": ParameterValue(LaunchConfiguration("transport_mode"), value_type=str),
                 "manual_export_dir": ParameterValue(LaunchConfiguration("manual_export_dir"), value_type=str),
+                "status_period_ms": ParameterValue(LaunchConfiguration("status_period_ms"), value_type=int),
+                "idle_prompt_period_ms": ParameterValue(LaunchConfiguration("idle_prompt_period_ms"), value_type=int),
                 "templates_dir": ParameterValue(LaunchConfiguration("templates_dir"), value_type=str),
                 "validator_config_path": ParameterValue(LaunchConfiguration("validator_config_path"), value_type=str),
                 "mapper_config_path": ParameterValue(LaunchConfiguration("mapper_config_path"), value_type=str),
@@ -85,6 +97,8 @@ def generate_launch_description():
             log_level_arg,
             transport_mode_arg,
             manual_export_dir_arg,
+            status_period_ms_arg,
+            idle_prompt_period_ms_arg,
             templates_dir_arg,
             validator_config_path_arg,
             mapper_config_path_arg,

@@ -1145,6 +1145,16 @@ TEST(KukaArcTechAdapterTest, AdapterNodePipelineEndToEnd) {
     opts.append_parameter_override("debug_dir", "");
 
     auto adapter = std::make_shared<AdapterNode>(opts);
+    EXPECT_EQ(adapter->get_parameter("status_period_ms").as_int(), 200);
+    EXPECT_EQ(adapter->get_parameter("idle_prompt_period_ms").as_int(), 500);
+
+    // 非法 status_period_ms（<= 0）在节点构造期快速失败拦截
+    {
+        rclcpp::NodeOptions bad_period_opts = opts;
+        bad_period_opts.append_parameter_override("status_period_ms", 0);
+        EXPECT_THROW(std::make_shared<AdapterNode>(bad_period_opts), std::invalid_argument);
+    }
+
     auto client_node = std::make_shared<rclcpp::Node>("test_adapter_client");
     auto action_client = rclcpp_action::create_client<AdapterNode::ExecuteBackendJob>(
         client_node, "/adapter/kuka_arctech/execute_job");
