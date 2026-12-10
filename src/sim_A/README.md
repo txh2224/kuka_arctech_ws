@@ -38,6 +38,8 @@ ros2 launch sim_A sim_a.launch.py job_file:=job_multi_motion_square.json
 ```
 
 > 说明：工作区通过 `./build.sh`（`--symlink-install`）构建后，直接修改现有 `config/*.json` 重跑即生效；若新增了新的 `.json` 文件，跑一次 `./build.sh` 更新符号链接即可通过文件名直接引用。
+>
+> **V2.10 外部轴兼容提示**：`kuka_arctech_adapter/config/mapper.json` 默认启用了 `E1` / `E2` 外部轴（`mock-axis-binding-1.0`），而本包 `config/` 下的运动预设（除 `job_single_wld024.json` 外）仍为 V2.9 纯 6 轴报文。直接回放上述 6 轴运动预设会被 `JobValidator` 按 `AX-T03 / AX-T06` 拒绝；如需用这些预设测试纯 6 轴流程，请将 `mapper.json` 中的 `external_axis_binding_version` 置为 `""` 且将 `external_joint_map`、`external_axis_map` 置为 `{}`，或在作业 JSON 的运动步骤中补齐 `external_axes` 与 `constraint_json.external_axis_binding_version`。
 
 ## 预设作业一览（`config/`）
 

@@ -26,15 +26,15 @@ kuka_arctech_ws/
 │   │   │   │   ├── job_ir.h                    #       内部中间表示 (KukaArcTechJobIR) 与各步载荷结构
 │   │   │   │   └── status_constants.h          #       程序状态/电弧状态/步骤终态/Action 终态字符串常量
 │   │   │   ├── config/                         #     [配置模块] 每个配置文件一个结构体 + 加载函数，配置非法时节点启动失败
-│   │   │   │   ├── validator_config.*          #       vali_config 结构体、validator.json 加载与取值合理性检查
-│   │   │   │   └── mapper_config.*             #       MapperConfig 结构体、mapper.json 加载与 joint_axis_map 轴名检查
+│   │   │   │   ├── validator_config.*          #       vali_config 结构体、validator.json 加载（含 A1~A6 / E1~E6 软限位）
+│   │   │   │   └── mapper_config.*             #       MapperConfig 结构体、mapper.json 加载（本体轴映射 + E1~E6 外部轴双表校验）
 │   │   │   ├── frontend/                       #     [前端解析] 输入校验与语义映射
-│   │   │   │   ├── job_validator.*             #       双阶段校验器：Goal 外层校验 + IR 限位/轴名/时序/白名单校验
-│   │   │   │   └── semantic_mapper.*           #       语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR
+│   │   │   │   ├── job_validator.*             #       双阶段校验器：Goal 外层校验 + IR 限位/外部轴契约(AX-T01~06)/时序/白名单校验
+│   │   │   │   └── semantic_mapper.*           #       语义映射器：AtomicInstruction JSON -> KukaArcTechJobIR（含外部轴 SI->KRL 换算）
 │   │   │   ├── compiler/                       #     [编译检查] KRL 代码生成与离线安全门
-│   │   │   │   ├── template_engine.*           #       模板引擎：白名单占位符渲染生成 KRL .src / .dat
+│   │   │   │   ├── template_engine.*           #       模板引擎：白名单占位符渲染生成 KRL .src / .dat（含 E6AXIS/E6POS 外部轴实值）
 │   │   │   │   ├── weld_recipe_loader.*        #       焊接工艺配方加载器：解析 weld_recipes.json 生成 *_WDAT 声明
-│   │   │   │   └── static_checker.*            #       静态检查器：语法/成对指令/未验证模板安全门 + Manifest 生成
+│   │   │   │   └── static_checker.*            #       静态检查器：语法/成对指令/未验证模板安全门 + 含外部轴快照的 Manifest 生成
 │   │   │   ├── runtime/                        #     [运行传输] 执行状态机与控制器通信抽象
 │   │   │   │   ├── program_executor.*          #       作业执行编排器：只读分流、PLC 焊缝握手、超时/取消与结果汇总
 │   │   │   │   ├── krc_transport.h             #       控制器传输抽象接口 (IKrcTransport) 与 TransportMode 枚举
@@ -42,25 +42,25 @@ kuka_arctech_ws/
 │   │   │   │   └── manual_krc_transport.*      #       Manual 人工兜底后端（原子落盘导出至 output/）
 │   │   │   └── utils/                          #     [通用工具] 无业务状态算法与旁路诊断库
 │   │   │       ├── json_config.*               #       与业务无关的 JSON 配置严格读取：类型检查、多级键、未知字段报错
-│   │   │       ├── krl_utils.*                 #       KRL 程序名/轴名/枚举校验、注释换行清洗、CRLF 与数值格式化
+│   │   │       ├── krl_utils.*                 #       KRL 程序名/轴槽位/外部轴 SI<->KRL 换算、注释清洗、CRLF 与数值格式化
 │   │   │       ├── package_path.*              #       ROS 2 包 share 目录与本地路径回退解析
 │   │   │       ├── pose_conversion.*           #       ROS 米/四元数 <-> KUKA 毫米/ZYX 欧拉角互转
 │   │   │       ├── wire_status.*               #       ROS 2 通信边界对外状态与模式枚举转换
-│   │   │       ├── result_json.*               #       统一组装契约要求的 result_json / step_results / evidence
+│   │   │       ├── result_json.*               #       统一组装契约要求的 result_json / step_results / V2.10 1.1.0 外部轴证据
 │   │   │       ├── sha256.*                    #       生成 .src / .dat 的 SHA-256 指纹
 │   │   │       ├── time_utils.*                #       UTC ISO-8601 毫秒时间戳格式化
 │   │   │       ├── debug_recorder.*            #       异步后台写入 debug/*.jsonl 全链路通信审计日志
 │   │   │       └── terminal_color.h            #       终端日志 ANSI 状态配色常量
 │   │   │
 │   │   ├── config/                             #   运行期外部配置（热修改无需重编）
-│   │   │   ├── mapper.json                     #     程序名前缀、默认 seam_id、工具/基座/WDAT 映射表
-│   │   │   ├── validator.json                  #     关节/笛卡尔限位、最大速度加速度、WDAT 与测量通道白名单
+│   │   │   ├── mapper.json                     #     程序名前缀、工具/基座/WDAT/本体轴映射表及 E1~E6 外部轴双表标定（默认开启 E1/E2）
+│   │   │   ├── validator.json                  #     本体/外部轴软限位、笛卡尔限位、程序名上限、最大速度加速度及 WDAT/通道白名单
 │   │   │   └── weld_recipes.json               #     AS/AW/AC/WV_WDAT 焊接工艺参数组与起收弧覆盖配置
 │   │   ├── templates/kss8_arctech38/           #   KRL 黄金模板库
 │   │   │   ├── dry_run_motion/                 #     已验证纯运动/空跑黄金模板 (verified_on_krc: true)
 │   │   │   └── straight_weld/                  #     实焊草稿模板 (Arc_On/Arc_Off + *_WDAT，verified_on_krc: false)
 │   │   ├── launch/kuka_arctech_adapter.launch.py
-│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件（23 个用例，含 KA-T01 ~ KA-T09）
+│   │   └── test/test_kuka_arctech_adapter.cpp  #   自动化单元测试套件（25 个用例，含 KA-T01 ~ KA-T09 与 AX-T01 ~ AX-T07）
 │   │
 │   └── sim_A/                                  # [测试端] 模拟 A 组客户端包（详见 src/sim_A/README.md）
 │       ├── config/*.json                       #   8 组单步/多步预设作业样例
@@ -170,10 +170,10 @@ flowchart TB
 | **顶层节点入口** | `AdapterNode` (`adapter_node.*`) | Action `Goal` / `Cancel`、`StopBackendJob` 请求 | Action `Feedback` / `Result`、200ms `BackendStatus` | 持有单槽位 `active_job`，串联后续全部组件；旁路调用 `utils::DebugRecorder` 与 `utils::make_rejected_result_json` |
 | **公共定义 (`common/`)** | `error_code` / `job_ir` / `status_constants` | — | 标准 `ErrorCode`、`KukaArcTechJobIR`、状态字符串常量 | 纯头文件契约定义，无上层业务依赖 |
 | **配置模块 (`config/`)** | `load_validator_config` / `load_mapper_config` | 配置文件路径 | `vali_config` / `MapperConfig` | 基于 `utils::ConfigNode` 严格读取；文件缺失、解析失败、类型错误、未知字段或取值不合理时抛 `utils::ConfigError`，节点构造失败退出 |
-| **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 使用 `vali_config`（[`validator.json`](src/kuka_arctech_adapter/config/validator.json) 的限位、速度阈值、`seam_id` 上限与白名单），并在校验阶段提前检查 `ROB-010` 关节轴名映射 |
-| **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 使用 `MapperConfig`（[`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)）；调用 `utils::ros_to_kuka_pose` 完成坐标系与单位换算 |
-| **编译检查 (`compiler/`)** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
-| **编译检查 (`compiler/`)** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 与 `JobValidator` 共用节点加载的同一份 `vali_config`（`wdat_allowlist`、程序名长度上限）；调用 `utils::sha256_hex`；拦截非 Mock 模式下的未验证模板 |
+| **前端解析 (`frontend/`)** | `JobValidator` | 原始 `Goal` 或 `KukaArcTechJobIR` | `ErrorCode`（通过为 `OK`，拒绝为 `KA_JOB_INVALID`） | 使用 `vali_config`（[`validator.json`](src/kuka_arctech_adapter/config/validator.json) 的 `A1~A6` / `E1~E6` 软限位、速度阈值、`seam_id` 上限与白名单），校验 `ROB-010` 轴名映射及 V2.10 外部轴准入规则（`AX-T01 ~ AX-T06`） |
+| **前端解析 (`frontend/`)** | `SemanticMapper` | `ExecuteBackendJob::Goal`（含各 `*_json` 字符串） | 结构化中间表示 `KukaArcTechJobIR` | 使用 `MapperConfig`（[`mapper.json`](src/kuka_arctech_adapter/config/mapper.json)，`max_program_name_length` 由节点从 `validator_config` 同步注入）；完成笛卡尔位姿换算及外部轴 `q_krl = direction * scale * q_si + offset` 换算 |
+| **编译检查 (`compiler/`)** | `TemplateEngine` / `weld_recipe_loader` | `KukaArcTechJobIR` | `ProgramPackage`（内存中的 `.src` 与 `.dat` 文本） | 读取 [`templates/kss8_arctech38/`](src/kuka_arctech_adapter/templates/kss8_arctech38) 黄金模板，向 `.dat` `E6AXIS`/`E6POS` 写入 `E1~E6` 原生实值（未配置槽位保持 `0.0`），实焊作业动态加载 [`weld_recipes.json`](src/kuka_arctech_adapter/config/weld_recipes.json) 生成 `Arc_On` / `Arc_Off` 与 `*_WDAT` 声明 |
+| **编译检查 (`compiler/`)** | `StaticChecker` | `ProgramPackage` + `KukaArcTechJobIR` + 当前传输模式 | 填充 `artifact_manifest_json` 或返回 `KA_STATIC_CHECK_FAILED` | 与 `JobValidator` 共用节点加载的同一份 `vali_config`（`wdat_allowlist`、程序名长度上限）；调用 `utils::sha256_hex`；记录生效的外部轴绑定摘要；拦截非 Mock 模式下的未验证模板 |
 | **运行传输 (`runtime/`)** | `ProgramExecutor` | `KukaArcTechJobIR` + 可选 `ProgramPackage` + `stop_requested` 原子标志 | `ExecutionResult`（终态、错误码、完整 N 条 `step_results`） | 独占调用 `IKrcTransport` 的部署/启停/焊缝握手接口；调用 `utils::result_json` 构造逐步证据 |
 | **运行传输 (`runtime/`)** | `IKrcTransport` | 部署包、启停命令、`seam_id` 许可请求 | `DeployResult` / `CommandResult` / `SeamHandshakeResult` | `MockKrcTransport`（仿真执行）与 `ManualKrcTransport`（`.tmp` + `rename` 原子导出至 `output/`） |
 | **通用工具 (`utils/`)** | `utils/*` | 位姿结构体、字节流、执行步骤、ROS 通信事件 | 欧拉角/四元数、SHA-256 字符串、JSON 文本、`debug/*.jsonl` | 纯算法或独立后台日志队列，不反向耦合前端或执行状态机 |
@@ -202,13 +202,20 @@ flowchart TB
 
 | `instruction_id` | `capability_id` | 说明 |
 | --- | --- | --- |
-| `ROB-010` | `robot.motion.move_joint` | 关节运动（ROS `rad` -> KRL `deg` `E6AXIS` / `SPTP`，支持按 `joint_names` 映射 `A1..A6`） |
-| `ROB-011` | `robot.motion.move_linear` | 笛卡尔直线运动（ROS `m` + 四元数 -> KRL `mm` + ZYX 欧拉角 `E6POS` / `SLIN`） |
-| `ROB-015` | `robot.motion.follow_path` | 多路点连续笛卡尔轨迹跟随（展开为多段 `SLIN`） |
+| `ROB-010` | `robot.motion.move_joint` | 关节运动（ROS `rad` -> KRL `deg` `E6AXIS` / `SPTP`，支持按 `joint_names` 映射 `A1..A6` 及 V2.10 `external_axes` 同步写入 `E1..E6`） |
+| `ROB-011` | `robot.motion.move_linear` | 笛卡尔直线运动（ROS `m` + 四元数 -> KRL `mm` + ZYX 欧拉角 `E6POS` / `SLIN`，支持 V2.10 `external_axes` 同步写入 `E1..E6`） |
+| `ROB-015` | `robot.motion.follow_path` | 多路点连续笛卡尔轨迹跟随（展开为多段 `SLIN`，支持 `waypoints[i].external_axes` 逐路点写入 `E6POS` 的 `E1..E6`） |
 | `WLD-003` | `welder.recipe.select` | 焊接配方选择（通过 `recipe_wdat_map` 映射并校验 `WDAT` 白名单） |
 | `WLD-015` | `welder.arc.start` | 起弧请求（校验 `lease_ms` 并执行 PLC `seam_id` 许可握手） |
 | `WLD-016` | `welder.arc.stop` | 收弧请求（强制与 `WLD-015` 成对闭合校验） |
 | `WLD-024` | `welder.measure.get_process` | 焊接电流/电压过程量采样（回传于对应 `step_results[i].payload.readings`） |
+
+### 3. V2.10 外部轴配置与模式切换（`E1..E6`）
+
+外部轴启用状态直接由 [`config/mapper.json`](src/kuka_arctech_adapter/config/mapper.json) 决定，无需额外布尔开关：
+
+- **启用外部轴（默认）**：`external_joint_map`（逻辑 `axis_id -> E1..E6`）与 `external_axis_map`（`E1..E6 -> {type: "revolute"|"prismatic", direction: 1|-1, offset: <deg|mm>}`）严格 1:1 对应，且 `external_axis_binding_version` 非空（仓库默认启用 `E1: positioner_01.rotation` 与 `E2: linear_track_01.translation`）。此时三条运动指令必须携带完整的已配置外部轴目标与匹配的 `constraint_json.external_axis_binding_version`，软限位由 [`config/validator.json`](src/kuka_arctech_adapter/config/validator.json) 的 `external_axis_limits` 与可选的 `constraint_json.external_axis_limits` 求交收紧（`TIGHTEN_ONLY`），运动步结果按 `1.1.0` 契约回传 SI 单位的 `external_axis_states`、`external_axis_tracking`（及 `ROB-015` 的 `external_axis_waypoints_completed`）。
+- **纯 6 轴模式（V2.9 兼容）**：将 `mapper.json` 中 `external_axis_binding_version` 置为 `""`（或省略），并将 `external_joint_map`、`external_axis_map` 置为 `{}`，即自动退回纯 6 轴契约，`.dat` 中 `E1..E6` 恒为 `0.0`，`result_json` 与 `artifact_manifest.json` 不输出任何 `external_axis_*` 字段。
 
 ---
 
@@ -224,7 +231,7 @@ flowchart TB
 source /opt/ros/humble/setup.zsh
 source install/setup.zsh
 
-# 3. 运行自动化单元测试套件 (KA-T01 ~ KA-T09)
+# 3. 运行自动化单元测试套件 (25 个用例：KA-T01 ~ KA-T09 + AX-T01 ~ AX-T07)
 colcon test --packages-select kuka_arctech_adapter --event-handlers console_direct+
 colcon test-result --all
 ```
@@ -264,7 +271,7 @@ ros2 launch kuka_arctech_adapter kuka_arctech_adapter.launch.py transport_mode:=
 
 ### 2. 使用 `sim_A` 发送单步 / 多步预设作业
 
-`sim_A` 内置了 **4 个单步预设** 与 **4 个多步连续运动预设**（如矩形巡航、多点关节往返、双段轨迹空跑、8 步标准演示），完整列表与参数说明见 [`src/sim_A/README.md`](src/sim_A/README.md)：
+`sim_A` 内置了 **4 个单步预设** 与 **4 个多步连续运动预设**（如矩形巡航、多点关节往返、双段轨迹空跑、8 步标准演示），完整列表与参数说明见 [`src/sim_A/README.md`](src/sim_A/README.md)（注：内置运动预设为 V2.9 纯 6 轴样例；在默认开启 `E1/E2` 的 `mapper.json` 下仅 `job_single_wld024.json` 可直接通过，回放其余 6 轴运动预设前需先按上文清空 `mapper.json` 外部轴表或补充外部轴字段）：
 
 ```zsh
 # 默认发送 8 步空跑焊接联调作业 (job_8steps_demo.json)
@@ -330,9 +337,10 @@ jq -c 'select(.job_id == "job_mock_002" or .current_job_id == "job_mock_002")' d
 - **已完成**：
   - 路线 A（ROS 2 契约闭环、7 类指令映射校验、单槽位互斥与 `KA_STOP_FAILED` 锁槽保护、`MockKrcTransport`）
   - 路线 B（KSS 8.x `dry_run_motion` 已验证空跑模板、`straight_weld@1.1-draft` 实焊草稿模板与 `weld_recipes.json` 动态参数渲染、`StaticChecker` 安全门与 SHA-256 清单、`ManualKrcTransport` 原子落盘导出）
-  - `utils/` 公共工具层去重解耦（`krl_utils` / `package_path` / `time_utils` / `pose_conversion` / `result_json` / `sha256`）、`DebugRecorder` JSONL 审计日志、`sim_A` 多场景测试集、自动化单测套件（全绿通过）
+  - V2.10 外部轴软件闭环（`E1..E6` 双表 1:1 映射与 `direction`/`offset` 标定换算、`AX-T01 ~ AX-T06` 准入与 `TIGHTEN_ONLY` 软限位求交、`.dat` `E6AXIS`/`E6POS` 外部轴实值渲染、`artifact_manifest.json` 绑定摘要及 `1.1.0` SI 结果回传）
+  - `utils/` 公共工具层去重解耦（`json_config` / `krl_utils` / `package_path` / `time_utils` / `pose_conversion` / `wire_status` / `result_json` / `sha256`）、`DebugRecorder` JSONL 审计日志、`sim_A` 测试客户端、25 项自动化单测套件（全绿通过）
 - **待现场条件具备后接入**：
-  - 在真实 KRC 示教器上加载验证 `straight_weld` 实焊模板与 `weld_recipes.json` 工艺参数字段，确认无误后将 `verified_on_krc` 切换为 `true`
-  - 实现连接真实 KRC / PLC 的 `VerifiedKrcTransport`（程序自动部署启停 + 实时电流电压采集）及现场验收测试 `KA-T10 ~ KA-T12`
+  - 在真实 KRC 示教器上加载验证 `straight_weld` 实焊模板、`weld_recipes.json` 工艺参数字段及外部轴联动基坐标系/零偏方向标定，确认无误后将 `verified_on_krc` 切换为 `true`
+  - 实现连接真实 KRC / PLC 的 `VerifiedKrcTransport`（程序自动部署启停、本体与外部轴实时位置/速度采集与停机停稳核验 `AX-T08`、实时电流电压采集）及现场验收测试 `KA-T10 ~ KA-T12`
 
 > **注意**：目前只有 Mock 模式能走到成功执行路径，`result_json.step_results` 中的观测数据（实际关节角与位姿、误差、电弧状态、电流电压等）全部是模拟值或目标值回填，每步完成也是靠计时判定，不是靠控制器反馈。尚未建立真实观测数据到 Result 的生成路径，非 Mock、非 Manual 模式会被执行器直接拒绝。逐字段清单、结构上缺失的接口以及上真机前要修的 KRL 问题，见 [真机接入清单](docs/hardware_integration.md)。

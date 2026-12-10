@@ -1,13 +1,13 @@
 # 真机接入清单：模拟数据与待实现项
 
-本文列出 `kuka_arctech_adapter` 中尚未接入真实设备的部分，供上真机调试时逐项替换。代码位置以 2026-12-09 的代码结构为准，行号可能随后续修改漂移，以函数名为准。
+本文列出 `kuka_arctech_adapter` 中尚未接入真实设备的部分，供上真机调试时逐项替换。代码位置以 2026-12-10 的代码结构为准，行号可能随后续修改漂移，以函数名为准。
 
 ## 1. 现状总览
 
 | 环节 | 状态 | 说明 |
 | --- | --- | --- |
-| Goal 校验、语义映射、IR 校验 | 已实现 | 处理真实输入 |
-| 模板渲染、静态检查、SHA-256 清单 | 已实现 | 生成真实文件，但程序本身有待修问题，见第 5 节 |
+| Goal 校验、语义映射、IR 校验（含 V2.10 外部轴 `AX-T01~06`） | 已实现 | 处理真实输入，完成本体轴与 `E1~E6` 外部轴单位换算及软限位求交 |
+| 模板渲染（含 `.dat` `E6AXIS`/`E6POS` 外部轴实值）、静态检查、SHA-256 清单 | 已实现 | 生成真实文件，但程序本身仍有上真机前待修问题，见第 5 节 |
 | Manual 导出 | 已实现 | 不伪造执行结果，各层状态见下文 |
 | 取消、超时、停机失败锁槽等状态机 | 已实现 | 通过 Mock 故障注入测试 |
 | 成功执行路径与 `step_results` 中的观测数据 | **仅有 Mock 模拟** | 尚无真实观测数据到 Result 的生成路径，见第 2、3 节 |
@@ -41,6 +41,12 @@ Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src
 | ROB-015 | `payload.completed_waypoints` | 等于输入路径点数 | 控制器实际走过的路径点数（中途停止时会小于总数） |
 | ROB-015 | `payload.actual_pose` | 回填最后一个路径点 | KRC 实际 TCP 位姿 |
 | ROB-015 | `payload.max_path_deviation_m` | 固定 `0.0` | 实际轨迹采样 |
+| ROB-010/011/015（启用外部轴时） | `payload.external_axis_states[*].position` | 回填请求 SI 目标值 `position_si`（ROB-015 取末路径点，`rad` 或 `m`） | KRC 实际外部轴位置 `$AXIS_ACT.E1..E6`（`deg`/`mm`），经 `utils::external_axis_krl_to_si()` 按 `direction` 与 `offset` 反向换算为 SI 单位 |
+| ROB-010/011/015（启用外部轴时） | `payload.external_axis_states[*].velocity` | 固定 `0.0` | KRC 外部轴实际速度 `$VEL_AXIS_ACT[7..12]`（或相邻采样差分）换算为 `rad/s` 或 `m/s` |
+| ROB-010/011/015（启用外部轴时） | `payload.external_axis_states[*].valid` | 固定 `true` | 由采集链路与对应外部轴使能/有效性状态判定 |
+| ROB-010/011/015（启用外部轴时） | `payload.external_axis_tracking[*].max_abs_error` / `settled` | 固定 `0.0` / `true` | 外部轴过程/终点误差采样与停稳判定（对照 `position_tolerance`、`settle_velocity` 与 `settle_duration_ms`） |
+| ROB-015（启用外部轴时） | `payload.external_axis_waypoints_completed` | 等于 `waypoint_external_axes.size()` | 控制器实际完成的外部轴协同路径点数 |
+| ROB-010/011/015（启用外部轴时） | `evidence.external_axis_validation` | Mock 模式下写 `"MOCK_ONLY"` | 真机路径（`simulated=false`）不得标记 `"MOCK_ONLY"`，应按实测证据输出 |
 | WLD-003 | `payload.active_program_id` | 回显请求的 `program_id` | 焊机或 PLC 回读的当前配方号 |
 | WLD-015 | `payload.arc_established` | 固定 `true` | ArcTech 或 PLC 的电弧建立信号 |
 | WLD-016 | `payload.arc_stopped` | 固定 `true` | ArcTech 或 PLC 的电弧熄灭信号 |
@@ -60,7 +66,7 @@ Mock 成功路径下，这些字段全部由 [`build_mock_step_output()`](../src
 
 | 能力 | 用于 |
 | --- | --- |
-| 读取实际轴角与轴速度 | ROB-010 的 `actual_rad`、误差和稳定判定 |
+| 读取本体与外部轴实际位置及速度（`$AXIS_ACT` 的 `A1..A6`、`E1..E6` 与轴速度） | ROB-010 的 `actual_rad`、ROB-010/011/015 的 `external_axis_states` / `external_axis_tracking`、误差与停稳判定，以及停机时外部轴是否实际停稳（`AX-T08`） |
 | 读取实际 TCP 位姿 | ROB-011/015 的 `actual_pose` 和误差 |
 | 读取程序执行进度（当前在第几步） | 见 3.2 |
 | 读取焊接过程量（电流、电压） | WLD-024 |
@@ -105,7 +111,7 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 | 焊缝许可从不收回 | [program_executor.cpp:455](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L455) 是唯一调用，参数固定为 `true` | 收弧、失败、取消后都没有调用 `set_seam_permission(seam_id, false)` |
 | `lease_ms` 只做了校验，没有执行 | `job_validator.cpp` 只检查非零 | 没有租约计时，到期也不会自动收弧或停机 |
 | 故障只在每步开始前检查 | [program_executor.cpp:438](../src/kuka_arctech_adapter/src/runtime/program_executor.cpp#L438) | 步骤执行中发生的故障要等到下一步才会发现 |
-| 停机结果是模拟的 | `MockKrcTransport::stop_program` | 真机需回读程序状态，确认已停止后才返回成功 |
+| 停机结果是模拟的 | `MockKrcTransport::stop_program` | 真机需同时回读程序状态以及本体轴与已配置外部轴（`E1..E6`）的实际速度是否归零停稳（`AX-T08`），全部确认停稳后才返回 `ok=true`；若外部轴未确认停稳须返回失败以触发 `KA_STOP_FAILED` 锁槽与对外 `UNKNOWN` 状态 |
 
 #### `seam_id` 与 PLC 焊缝许可（暂时保留，待现场确认）
 
@@ -143,26 +149,26 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 - 调整单作业锁：起弧后只接受同一 seam 的后续 Goal。
 - 确认 ArcTech 是否允许电弧跨 KRL 程序保持。如果不允许，拆分的 Goal 只能先在 Adapter 内部合并，再一次性生成程序，这会改变“每个 Goal 独立返回结果”的语义。
 
-### 3.6 执行约束与结果契约尚未参与判定
+### 3.6 部分执行约束与结果契约尚未参与判定
 
-`SemanticMapper` 只校验这三个字段是合法的 JSON 对象，然后原样存入 IR（[semantic_mapper.cpp:485-511](../src/kuka_arctech_adapter/src/frontend/semantic_mapper.cpp#L485-L511)），再写进调试记录。执行器和结果生成都不读取它们。
+`SemanticMapper` 与 `JobValidator` 目前仅解析并落实了部分 `constraint_json` 字段；`safety_json` 与 `result_contract_json` 仍只校验为合法 JSON 对象后原样存入 IR 并写入调试记录，尚未参与准入或执行成功判定。
 
 | 字段 | 当前用途 | 尚未落实 |
 | --- | --- | --- |
-| `constraint_json` | 只读取 `settle_duration_ms`，并在 Mock 结果中原样回填 | `max_state_age_ms`、`joint_tolerance_rad`、`settle_velocity_rad_s`、`position_tolerance_m`、`orientation_tolerance_rad`、`max_path_deviation_m` 都没有用于任何判定 |
+| `constraint_json` | 读取 `settle_duration_ms`（Mock 结果回填）、`external_axis_binding_version`（`AX-T06` 绑定版本强校验）及 `external_axis_limits`（将 `position_min` / `position_max` 换算后与本地 `validator.json` 做 `TIGHTEN_ONLY` 位置软限位求交，`AX-T04`） | `max_state_age_ms`、`joint_tolerance_rad`、`settle_velocity_rad_s`、`position_tolerance_m`、`orientation_tolerance_rad`、`max_path_deviation_m` 未参与判定；`external_axis_limits` 中的 `max_velocity`、`max_acceleration`、`position_tolerance`、`settle_velocity` 仅校验 `> 0`，未折算写入 KRL 限速也未参与真机停稳判定 |
 | `safety_json` | 无 | `policy_id`、`applied_bundle_ids`、`constraint_revision` 没有对应的后端执行条件，例如拒绝未知的 `policy_id` |
-| `result_contract_json` | 无 | `completion_condition` 和 `required_outputs` 没有参与成功判定。Mock 输出字段按指令类型写死，不读取 `required_outputs`，也不做校验 |
+| `result_contract_json` | 无 | `contract_version`、`completion_condition` 和 `required_outputs` 没有参与准入或成功判定。Mock 输出字段按指令类型及是否携带外部轴固定组装（携带外部轴时按 `1.1.0` 输出 `external_axis_*`），不校验 `result_contract_json` 版本号 |
 
 接入真机后，一个步骤只有同时满足以下条件才能判为成功：
 
-1. `completion_condition` 对应的真实条件成立（`target_reached`、`path_completed`、`arc_established` 等）。
+1. `completion_condition` 对应的真实条件成立（`target_reached`、`path_completed`、`arc_established` 等，含本体与外部轴同时到位停稳）。
 2. `required_outputs` 中的字段全部由真实数据填充。
-3. 误差在 `constraint_json` 的容差之内。
+3. 本体与外部轴误差均在 `constraint_json` 的容差之内。
 4. 观测数据的时间不早于 `max_state_age_ms`。
 
 任一条件不满足，都返回失败。
 
-遇到不支持的契约时怎么处理，A 组 V2.10 规格书 5.3 节已经给出答案：不支持的 `contract_version` 必须拒绝；`policy_id` 由 B 组核对，必要时拒绝；B 组无法落实的约束不能用于真实执行。当前代码这三项都没有检查。V2.10 的外部轴作业使用 `contract_version` 1.1.0 并在参数中带 `external_axes`，由于版本不做检查、未知字段也不拒绝，这类作业目前会被当成六轴作业接受，外部轴目标被丢弃。
+遇到不支持的契约时怎么处理，A 组 V2.10 规格书 5.3 节已经给出答案：不支持的 `contract_version` 必须拒绝；`policy_id` 由 B 组核对，必要时拒绝；B 组无法落实的约束不能用于真实执行。目前 V2.10 外部轴的位置目标、绑定版本和位置收紧限位已接入校验与编译，但 `result_contract_json.contract_version` 与 `safety_json.policy_id` 的显式白名单检查仍待补齐。
 
 ## 4. Mock 模式可注入的故障
 
@@ -185,7 +191,9 @@ Mock 执行使用 `std::chrono::steady_clock` 计算完成时间与超时截止�
 
 | 优先级 | 问题 | 位置 | 建议 |
 | --- | --- | --- | --- |
-| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp:147-149、193-194、209](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp#L147-L209) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
+| 实机运动阻断 | 速度、加速度的换算基准是假设值：关节速度以 3.14 rad/s 为 100%，关节加速度以 10 rad/s² 为 100%，直线加速度以 5 m/s² 为 100%。KUKA 的 `SVEL_JOINT` 百分比是相对每根轴各自的最大速度，各轴不同，统一基准会让各轴实际速度与请求不符。另外存在下限抬速：百分比被 clamp 到至少 1%，直线速度被 `std::max` 到至少 0.001 m/s，请求低于下限时，实际速度会高于 A 组请求 | [template_engine.cpp](../src/kuka_arctech_adapter/src/compiler/template_engine.cpp) | 按目标控制器机器数据中各轴的最大速度、最大加速度和 CP 加速度上限设定基准（做成配置项，具体参数以现场 KSS 版本文档为准）。按各轴最大速度中的最高值换算，保证任一轴都不超过请求。请求低于下限时拒绝作业，不要抬高速度 |
+| 高（外部轴动态限速未写入 KRL） | `.dat` 已写入 `E6AXIS`/`E6POS` 的 `E1..E6` 实值且 `EXAX_IGN 0` 允许同步运动，但 `.src` 仅靠 `BAS(#INITMOV, 0)` 将 `$VEL_EXTAX[1..6]` / `$ACC_EXTAX[1..6]` 置为默认 100%，`constraint_json.external_axis_limits` 中的 `max_velocity` / `max_acceleration` 仅做了 `> 0` 校验，未折算写入 KRL | `job_validator.cpp`、`template_engine.cpp` | 在配置中补充各物理外部轴（`E1..E6`）的机器额定最大速度与最大加速度，在运动步骤前按请求动态约束折算并写入 `$VEL_EXTAX[k]` / `$ACC_EXTAX[k]`（请求低于下限时拒绝作业） |
+| 高（外部轴标定与运动学耦合基座待核对） | `config/mapper.json` 默认启用 `E1` / `E2` 的 `direction: 1, offset: 0.0` 及 `validator.json` 的 `external_axis_limits` 均为 Mock 参数；且 `FDAT` 当前固定输出 `IPO_FRAME #BASE` 与 `frame_id_map` 对应的 `BASE_NO`（`base -> 0`） | `config/mapper.json`、`config/validator.json`、`template_engine.cpp` | 上真机前必须对照 WorkVisual 工程核实 `$EX_AX_NUM`、各外部轴正方向、机械零偏与行程软限位；若变位机/地轨启用了 KUKA 外部运动学耦合（`EK` / 移动基坐标系 `BASE_DATA[17..32]`），需将 `frame_id_map` 映射到对应的耦合基座号并确认 `IPO_FRAME` 模式 |
 | 低（换行防注入已收敛） | 写入 KRL 注释与元信息占位符的字符串已通过 `utils::sanitize_krl_comment_field()` 替换 `\r` / `\n` 为空格，防止折行注入可执行代码；但尚未限制非 ASCII 或 `{`、`}` 字符 | `template_engine.cpp`、[krl_utils.cpp](../src/kuka_arctech_adapter/src/utils/krl_utils.cpp) | 若现场 KSS 对注释字符集或花括号敏感，可在 `JobValidator` 中进一步限制为可打印 ASCII 并禁止 `{`、`}` |
 | 高（待确认） | 只含 ROB-011/015 的作业第一条运动是 SLIN，真机上可能触发 BCO 运行 | 模板中去掉了真机导出里的 `SPTP XHOME` | 先确认 KSS 的 BCO 要求、程序启动时的起始姿态和启动条件，再决定处理方式。**不能直接在程序首尾加 HOME**：A 组的指令序列未必要求回 HOME，自行增加运动会改变执行轨迹，并可能引入新的碰撞风险。可讨论的方向包括由 A 组在序列开头给出 ROB-010，或由 validator 拒绝不满足启动条件的作业 |
 | 高（待研究） | ROB-015 路径点之间没有圆滑过渡，每点都会精确暂停，实焊时可能影响焊缝连续性 | `render_step_krl(const FollowPathStep &)` 生成的 `SLIN` 没有 `C_SPL` | `C_SPL` 或 `SPLINE ... ENDSPLINE` 可以研究，但**不能直接套用**：圆滑过渡会让实际路径偏离路径点，而 A 组规定了 `max_path_deviation_m`（`sim_A/config/job_8steps_demo.json` 中 ROB-015 为 0.002 m，ROB-011 为 0.001 m）。需要同时权衡焊接连续性和路径精度，例如按偏差上限限制圆滑距离，并用真实轨迹采样（3.1）验证偏差。LDAT 里照抄的 `APO_DIST 500`（mm）在没有 `C_SPL` 时不生效，一旦启用圆滑必须按偏差上限重新设定 |
