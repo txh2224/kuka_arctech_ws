@@ -235,6 +235,25 @@ bool resolve_krl_e6axis_deg(
         }
     }
 
+    for (const auto &ext_target : step.external_axes) {
+        const int slot = parse_canonical_krl_axis_slot(ext_target.krl_axis);
+        if (slot < static_cast<int>(kKrlBaseAxisCount) ||
+            slot >= static_cast<int>(kMaxKrlE6AxisSlots)) {
+            error_message = "move_joint 的 external_axes 物理轴名非法：" + ext_target.krl_axis;
+            return false;
+        }
+        const auto slot_idx = static_cast<std::size_t>(slot);
+        if (filled[slot_idx]) {
+            error_message =
+                "move_joint 中存在重复映射到外部轴 " + krl_axis_slot_name(slot) + " 的目标。";
+            return false;
+        }
+        filled[slot_idx] = true;
+        const std::size_t ext_idx = slot_idx - kKrlBaseAxisCount;
+        out_axis_deg.e[ext_idx] = ext_target.position_krl;
+        out_axis_deg.e_filled[ext_idx] = true;
+    }
+
     if (step.joint_names.size() >= kKrlBaseAxisCount) {
         for (std::size_t a_idx = 0; a_idx < kKrlBaseAxisCount; ++a_idx) {
             if (!out_axis_deg.a_filled[a_idx]) {
@@ -261,6 +280,28 @@ bool resolve_krl_joint_axes_deg(
     }
     out_axis_deg = resolved.a;
     return true;
+}
+
+double external_axis_si_to_krl_scale(ExternalAxisType type) {
+    return type == ExternalAxisType::PRISMATIC ? 1000.0 : kRadToDeg;
+}
+
+double external_axis_si_to_krl(const ExternalAxisSpec &spec, double value_si) {
+    const double scale = external_axis_si_to_krl_scale(spec.type);
+    return static_cast<double>(spec.direction) * scale * value_si + spec.offset;
+}
+
+double external_axis_krl_to_si(const ExternalAxisSpec &spec, double value_krl) {
+    const double scale = external_axis_si_to_krl_scale(spec.type);
+    return static_cast<double>(spec.direction) * (value_krl - spec.offset) / scale;
+}
+
+const char *external_axis_krl_unit(ExternalAxisType type) {
+    return type == ExternalAxisType::PRISMATIC ? "mm" : "deg";
+}
+
+const char *external_axis_si_unit(ExternalAxisType type) {
+    return type == ExternalAxisType::PRISMATIC ? "m" : "rad";
 }
 
 }  // namespace utils

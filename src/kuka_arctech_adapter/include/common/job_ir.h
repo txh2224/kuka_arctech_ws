@@ -27,11 +27,51 @@ struct JointAxisBinding {
     std::string krl_axis;
 };
 
+// 外部附加轴物理类型
+enum class ExternalAxisType {
+    REVOLUTE = 0,   // 旋转外部轴（如变位机）：SI 输入 rad -> KUKA 输出 deg
+    PRISMATIC = 1,  // 直线外部轴（如地轨）：SI 输入 m -> KUKA 输出 mm
+};
+
+// 物理外部轴（E1~E6）的运动学类型与标定参数（offset 采用 KUKA 原生单位：旋转 deg / 直线 mm）
+struct ExternalAxisSpec {
+    std::string krl_axis;  // 规范大写物理轴名（E1~E6）
+    std::string axis_id;   // 绑定的逻辑轴名（与 external_joint_map 严格一一对应）
+    ExternalAxisType type{ExternalAxisType::REVOLUTE};
+    int direction{1};      // 运动正方向：仅允许 +1 或 -1
+    double offset{0.0};    // 控制器侧零点偏置（q_krl = direction * scale * q_si + offset）
+};
+
+// 单条外部轴运动目标（同时保存 SI 原始值与换算后的 KUKA 原生值 deg/mm）
+struct ExternalAxisTarget {
+    std::string axis_id;   // 逻辑外部轴 ID（如 "positioner_01.rotation"）
+    std::string krl_axis;  // 映射后的 KUKA 物理外部轴名（E1~E6）
+    ExternalAxisType type{ExternalAxisType::REVOLUTE};
+    double position_si{std::numeric_limits<double>::quiet_NaN()};   // 旋转 rad / 直线 m
+    double position_krl{std::numeric_limits<double>::quiet_NaN()};  // 旋转 deg / 直线 mm
+};
+
+// constraint_json.external_axis_limits 单轴约束（SI 输入及换算后的 KUKA 原生位置区间）
+struct ExternalAxisLimitConstraint {
+    std::string axis_id;
+    std::string krl_axis;
+    ExternalAxisType type{ExternalAxisType::REVOLUTE};
+    double position_min_si{std::numeric_limits<double>::quiet_NaN()};
+    double position_max_si{std::numeric_limits<double>::quiet_NaN()};
+    double position_min_krl{std::numeric_limits<double>::quiet_NaN()};
+    double position_max_krl{std::numeric_limits<double>::quiet_NaN()};
+    double max_velocity_si{-1.0};
+    double max_acceleration_si{-1.0};
+    double position_tolerance_si{-1.0};
+    double settle_velocity_si{-1.0};
+};
+
 //instruction_id为 ROB-010 代表关节运动，需要关节名和目标角度，速度和加速度
 struct MoveJointStep {
     std::vector<std::string> joint_names;
     std::vector<double> target_rad;
     std::vector<JointAxisBinding> resolved_axes;
+    std::vector<ExternalAxisTarget> external_axes;
     double max_velocity_rad_s{-1.0};
     double max_acceleration_rad_s2{-1.0};
 };
@@ -39,6 +79,7 @@ struct MoveJointStep {
 //instruction_id为 ROB-011 代表直线运动，需要坐标系、工具、目标位姿、速度和加速度
 struct MoveLinearStep {
     KukaPose target_pose;
+    std::vector<ExternalAxisTarget> external_axes;
     double speed_m_s{-1.0};
     double acceleration_m_s2{-1.0};
 };
@@ -46,6 +87,7 @@ struct MoveLinearStep {
 // instruction_id为 ROB-015 代表跟随路径，需要坐标系、工具和一系列路径点、速度
 struct FollowPathStep {
     std::vector<KukaPose> waypoints;
+    std::vector<std::vector<ExternalAxisTarget>> waypoint_external_axes;
     double speed_m_s{-1.0};
 };
 
@@ -89,6 +131,10 @@ struct JobStep {
     std::string capability_id;  // 如 "robot.motion.move_joint"
     uint32_t timeout_ms{0};     // 单步执行超时（0 表示不限）
     uint32_t settle_duration_ms{200}; // 来自 constraint_json.settle_duration_ms（默认 200ms）
+    bool has_external_axis_binding_version{false};
+    std::string external_axis_binding_version; // 来自 constraint_json.external_axis_binding_version
+    bool has_external_axis_limits{false};
+    std::vector<ExternalAxisLimitConstraint> external_axis_limits; // 来自 constraint_json.external_axis_limits
     std::string constraint_json;
     std::string safety_json;
     std::string result_contract_json;
@@ -105,6 +151,10 @@ struct KukaArcTechJobIR {
     int tool_id{-1};//焊枪编号？
     int base_id{-1};//工作台编号？
     uint32_t seam_id{0};//焊缝编号？
+
+    // 当前工作站由 mapper.json 生效的外部轴绑定版本与物理轴快照（按 E1~E6 顺序排列；未配置时均为空）
+    std::string external_axis_binding_version;
+    std::vector<ExternalAxisSpec> active_external_axes;
 
     // 按 Goal.instructions 原序保存的强类型步骤列表
     std::vector<JobStep> steps;

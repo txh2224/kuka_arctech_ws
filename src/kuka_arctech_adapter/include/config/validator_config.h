@@ -7,7 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+
+// 单轴位置软限位（本体轴 A1~A6 单位为 deg；外部轴 E1~E6 旋转轴为 deg、直线轴为 mm）
+struct AxisRangeLimit {
+    double min{0.0};
+    double max{0.0};
+};
 
 //目前不知道数据的合法范围时多少
 struct vali_config{
@@ -42,6 +49,11 @@ struct vali_config{
     std::unordered_set<std::string> wdat_allowlist;
     // 允许读取的过程量通道名（WLD-024）
     std::unordered_set<std::string> allowed_measure_channels{"current", "voltage"};
+
+    // 机械臂本体各轴（A1~A6）独立角度软限位（单位：deg）
+    std::unordered_map<std::string, AxisRangeLimit> joint_axis_limits;
+    // 外部附加轴（E1~E6）独立位置软限位（KUKA 原生单位：旋转轴 deg / 直线轴 mm）
+    std::unordered_map<std::string, AxisRangeLimit> external_axis_limits;
 };
 
 // 已安装包 share/config/validator.json 的路径

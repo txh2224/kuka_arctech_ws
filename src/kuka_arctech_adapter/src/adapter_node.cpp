@@ -81,10 +81,15 @@ vali_config load_validator_config_from_param(rclcpp::Node &node) {
         config_path.empty() ? default_validator_config_path() : config_path);
 }
 
-MapperConfig load_mapper_config_from_param(rclcpp::Node &node) {
+MapperConfig load_mapper_config_from_param(
+    rclcpp::Node &node,
+    std::size_t max_program_name_length) {
     const std::string config_path =
         node.declare_parameter<std::string>("mapper_config_path", "");
-    return load_mapper_config(config_path.empty() ? default_mapper_config_path() : config_path);
+    MapperConfig cfg =
+        load_mapper_config(config_path.empty() ? default_mapper_config_path() : config_path);
+    cfg.max_program_name_length = max_program_name_length;
+    return cfg;
 }
 
 // 创建模板引擎，若 templates_dir 为空则使用内置模板
@@ -109,7 +114,8 @@ AdapterNode::AdapterNode(const rclcpp::NodeOptions &options)
     : rclcpp::Node("adapter_node", options),
       validator_config_(load_validator_config_from_param(*this)),
       job_validator_(validator_config_),
-      semantic_mapper_(load_mapper_config_from_param(*this)),
+      semantic_mapper_(
+          load_mapper_config_from_param(*this, validator_config_.max_program_name_length)),
       template_engine_(create_template_engine_from_param(*this)),
       static_checker_(validator_config_),
       transport_(create_transport_from_param(*this)),

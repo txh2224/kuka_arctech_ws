@@ -26,6 +26,20 @@
   "min_angle_deg": -180.0,
   "max_angle_deg": 180.0,
 
+  "joint_axis_limits": {
+    "A1": { "min": -170.0, "max": 170.0 },
+    "A2": { "min": -185.0, "max": 65.0 },
+    "A3": { "min": -137.0, "max": 163.0 },
+    "A4": { "min": -185.0, "max": 185.0 },
+    "A5": { "min": -120.0, "max": 120.0 },
+    "A6": { "min": -350.0, "max": 350.0 }
+  },
+
+  "external_axis_limits": {
+    "E1": { "min": -180.0, "max": 180.0 },
+    "E2": { "min": 0.0, "max": 2000.0 }
+  },
+
   "wdat_allowlist": [
     "WDAT_DEMO_01",
     "WDAT_DEMO_02"

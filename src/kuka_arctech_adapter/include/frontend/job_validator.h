@@ -59,6 +59,12 @@ private:
         const struct KukaArcTechJobIR &job_ir,
         std::string &error_message) const;
 
+    //外部轴绑定版本、目标轴集合完整性与有效软限位校验（AX-T01~AX-T06）
+    ErrorCode validate_step_external_axes(
+        const struct KukaArcTechJobIR &job_ir,
+        const JobStep &step,
+        std::string &error_message) const;
+
     vali_config config_;
 };
 

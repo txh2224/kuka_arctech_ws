@@ -39,5 +39,25 @@
     "A4": "A4",
     "A5": "A5",
     "A6": "A6"
+  },
+
+  "external_axis_binding_version": "mock-axis-binding-1.0",
+
+  "external_joint_map": {
+    "positioner_01.rotation": "E1",
+    "linear_track_01.translation": "E2"
+  },
+
+  "external_axis_map": {
+    "E1": {
+      "type": "revolute",
+      "direction": 1,
+      "offset": 0.0
+    },
+    "E2": {
+      "type": "prismatic",
+      "direction": 1,
+      "offset": 0.0
+    }
   }
 }

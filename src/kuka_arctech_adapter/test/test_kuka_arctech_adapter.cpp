@@ -152,6 +152,45 @@ AtomicInst make_follow_path_inst(
     return inst;
 }
 
+// 构造匹配默认 config/mapper.json（已启用 E1 + E2 与 mock-axis-binding-1.0）的 V2.10 运动指令
+AtomicInst make_default_v210_joint_inst(
+    const std::string &inst_id = "inst_j1",
+    const std::string &extra_constraint_kv = "") {
+    AtomicInst inst;
+    inst.instruction_id = "ROB-010";
+    inst.instance_id = inst_id;
+    inst.capability_id = "robot.motion.move_joint";
+    inst.object_json = R"({"robot_id":"kuka_01"})";
+    inst.parameter_json =
+        R"({"joint_names":["A1","A2","A3","A4","A5","A6"],)"
+        R"("target_rad":[0.1,-0.5,1.0,0.0,0.5,0.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.0},)"
+        R"({"axis_id":"linear_track_01.translation","position":0.0}],)"
+        R"("max_velocity_rad_s":1.0,"max_acceleration_rad_s2":5.0})";
+    inst.constraint_json =
+        std::string(R"({"external_axis_binding_version":"mock-axis-binding-1.0")") +
+        extra_constraint_kv + "}";
+    return inst;
+}
+
+AtomicInst make_default_v210_linear_inst(
+    const std::string &inst_id = "inst_l1",
+    double acc = 2.5) {
+    AtomicInst inst;
+    inst.instruction_id = "ROB-011";
+    inst.instance_id = inst_id;
+    inst.capability_id = "robot.motion.move_linear";
+    inst.object_json = R"({"tool_id":"welding_torch_01","frame_id":"base"})";
+    inst.parameter_json =
+        R"({"target_pose":{"position_m":[0.45,0.1,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.0},)"
+        R"({"axis_id":"linear_track_01.translation","position":0.0}],)"
+        R"("speed_m_s":0.12,"acceleration_m_s2":)" +
+        std::to_string(acc) + "}";
+    inst.constraint_json = R"({"external_axis_binding_version":"mock-axis-binding-1.0"})";
+    return inst;
+}
+
 }  // namespace
 
 // KA-T01: 合法单步与只读查询路径 + 约束 settle_duration_ms 透传
@@ -161,16 +200,10 @@ TEST(KukaArcTechAdapterTest, KA_T01_ValidMotionAndReadOnlyQuery) {
     TemplateEngine engine(templates_root_path());
     StaticChecker checker(validator_config_path());
 
-    // 1. 单步 ROB-010 带自定义 settle_duration_ms
+    // 1. 单步 ROB-010 带默认 E1/E2 外部轴与自定义 settle_duration_ms
     auto goal = make_goal("t01_joint", true);
-    goal.instructions.push_back(make_joint_inst(
-        "inst_j1",
-        R"(["A1","A2","A3","A4","A5","A6"])",
-        R"([0.1,-0.5,1.0,0.0,0.5,0.0])",
-        1.0,
-        5.0,
-        0,
-        R"({"settle_duration_ms":350})"));
+    goal.instructions.push_back(
+        make_default_v210_joint_inst("inst_j1", R"(,"settle_duration_ms":350)"));
 
     std::string err_msg;
     ASSERT_EQ(validator.validate(goal, err_msg), ErrorCode::OK) << err_msg;
@@ -1221,8 +1254,8 @@ TEST(KukaArcTechAdapterTest, AdapterNodePipelineEndToEnd) {
 
     // 3. 标准运动作业 -> SUCCEEDED + 生成完整 SHA-256 清单与逐步结果
     auto motion_goal = make_goal("node_motion_ok", true);
-    motion_goal.instructions.push_back(make_joint_inst("inst_m1"));
-    motion_goal.instructions.push_back(make_linear_inst("inst_m2"));
+    motion_goal.instructions.push_back(make_default_v210_joint_inst("inst_m1"));
+    motion_goal.instructions.push_back(make_default_v210_linear_inst("inst_m2"));
     const auto motion_res = send_and_wait(motion_goal);
     EXPECT_EQ(motion_res.code, rclcpp_action::ResultCode::SUCCEEDED);
     EXPECT_TRUE(motion_res.result->success);
@@ -1256,7 +1289,11 @@ TEST(KukaArcTechAdapterTest, ExplicitConfigPathsAndEarlyJointAxisValidation) {
             "default_seam_id": 12,
             "tool_id_map": {"torch_custom": 7},
             "frame_id_map": {"table_custom": 9},
-            "recipe_wdat_map": {"WELD_CUSTOM_99": "WDAT_CUSTOM_99"}
+            "recipe_wdat_map": {"WELD_CUSTOM_99": "WDAT_CUSTOM_99"},
+            "joint_axis_map": {
+                "a1": "A1", "j2": "A2", "A3": "A3",
+                "joint4": "A4", "j5": "A5", "joint_6": "A6"
+            }
         })";
     }
 
@@ -1376,7 +1413,7 @@ TEST(KukaArcTechAdapterTest, AdapterNodeRelativeNamespaceSupport) {
     ASSERT_TRUE(stop_client->wait_for_service(std::chrono::seconds(5)));
 
     auto goal = make_goal("ns_robot1_job", true);
-    goal.instructions.push_back(make_joint_inst("inst_ns_1"));
+    goal.instructions.push_back(make_default_v210_joint_inst("inst_ns_1"));
     auto gh_future = action_client->async_send_goal(goal);
     ASSERT_EQ(gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     auto gh = gh_future.get();
@@ -1390,7 +1427,8 @@ TEST(KukaArcTechAdapterTest, AdapterNodeRelativeNamespaceSupport) {
     // 验证取消作业时 Action Result 对外返回 B_CANCELLED，且步骤 error_code 保持空字符串
     auto cancel_goal = make_goal("ns_robot1_cancel_job", true);
     for (int idx = 0; idx < 10; ++idx) {
-        cancel_goal.instructions.push_back(make_joint_inst("inst_cancel_" + std::to_string(idx)));
+        cancel_goal.instructions.push_back(
+            make_default_v210_joint_inst("inst_cancel_" + std::to_string(idx)));
     }
     auto cancel_gh_future = action_client->async_send_goal(cancel_goal);
     ASSERT_EQ(cancel_gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -1421,47 +1459,72 @@ TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) 
         }
     } cleanup{tmp_dir};
 
-    // 1. 默认 config/validator.json（min_weld_path_points=2, expected_joint_count=6）与 config/mapper.json（带 _comment_*）加载校验
+    // 1. 默认 config/validator.json（min_weld_path_points=2, expected_joint_count=6）与 config/mapper.json（启用 E1+E2）加载校验
     SemanticMapper default_mapper(mapper_config_path());
     JobValidator default_validator(validator_config_path());
     std::string err_msg;
 
     const std::string one_wp_json =
-        R"([{"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])";
+        R"([{"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.0},)"
+        R"({"axis_id":"linear_track_01.translation","position":0.0}]}])";
     const std::string two_wp_json =
-        R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
-        R"({"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])";
+        R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.0},)"
+        R"({"axis_id":"linear_track_01.translation","position":0.0}]},)"
+        R"({"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.1},)"
+        R"({"axis_id":"linear_track_01.translation","position":0.2}]}])";
 
     auto one_pt_goal = make_goal("a2b4_one_pt", true);
-    one_pt_goal.instructions.push_back(make_follow_path_inst(one_wp_json));
+    auto one_pt_inst = make_follow_path_inst(one_wp_json);
+    one_pt_inst.constraint_json = R"({"external_axis_binding_version":"mock-axis-binding-1.0"})";
+    one_pt_goal.instructions.push_back(one_pt_inst);
     KukaArcTechJobIR ir;
     ASSERT_EQ(default_mapper.map(one_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
 
     auto two_pt_goal = make_goal("a2b4_two_pt", true);
-    two_pt_goal.instructions.push_back(make_follow_path_inst(two_wp_json));
+    auto two_pt_inst = make_follow_path_inst(two_wp_json);
+    two_pt_inst.constraint_json = R"({"external_axis_binding_version":"mock-axis-binding-1.0"})";
+    two_pt_goal.instructions.push_back(two_pt_inst);
     ASSERT_EQ(default_mapper.map(two_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_EQ(default_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
 
     // 2. 带 // 与 /* */ 注释以及 _comment_* 字段的自定义 JSON：
-    //    min_weld_path_points=1，expected_joint_count=7（6 本体轴 + 1 外部变位机轴 E1），自定义 URDF 关节名
+    //    自定义本体 URDF 关节名、外部轴双表配置，以及逐轴角度软限位
     const fs::path commented_mapper_path = tmp_dir / "commented_mapper.json";
     {
         std::ofstream ofs(commented_mapper_path, std::ios::trunc);
         ofs << R"({
-            // 自定义业务关节名到 KUKA E6AXIS 的映射（含外部变位机轴 E1）
+            // 自定义业务关节名到 KUKA 本体轴 A1~A6 的映射 + 外部轴双表配置
             "_comment_joints": "仅开放自定义轴名，屏蔽默认 joint_1",
+            "program_name_prefix": "AI_",
+            "default_seam_id": 1,
             "tool_id_map": {"_comment": "焊枪映射", "welding_torch_01": 1},
             "frame_id_map": {"base": 0},
+            "recipe_wdat_map": {"WELD_PROGRAM_01": "WDAT_DEMO_01"},
             "joint_axis_map": {
-                "_comment_inner": "6 本体轴 + E1",
+                "_comment_inner": "6 本体轴",
                 "kr8_axis_1": "A1",
                 "kr8_axis_2": "A2",
                 "kr8_axis_3": "A3",
                 "kr8_axis_4": "A4",
                 "kr8_axis_5": "A5",
-                "kr8_axis_6": "A6",
+                "kr8_axis_6": "A6"
+            },
+            "external_axis_binding_version": "cell01-binding-1.0",
+            "external_joint_map": {
+                "_comment_ext": "变位机旋转轴",
                 "pos_table_1": "e1"
+            },
+            "external_axis_map": {
+                "e1": {
+                    "_comment_spec": "KUKA 侧零偏单位 deg",
+                    "type": "revolute",
+                    "direction": -1,
+                    "offset": 15.0
+                }
             }
         })";
     }
@@ -1469,24 +1532,45 @@ TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) 
     {
         std::ofstream ofs(commented_validator_path, std::ios::trunc);
         ofs << R"({
-            /* 允许单终点 follow_path 并启用 7 轴关节运动校验 */
-            "_comment_limits": "测试 JSONC 注释与动态边界",
+            /* 允许单终点 follow_path 并配置本体逐轴角度软限位 */
+            "_comment_limits": "测试 JSONC 注释与逐轴软限位",
             "min_weld_path_points": 1,
             "max_weld_path_points": 50,
-            "expected_joint_count": 7
+            "expected_joint_count": 6,
+            "joint_axis_limits": {
+                "A2": { "min": -185.0, "max": 65.0 },
+                "A6": { "min": -350.0, "max": 350.0 }
+            },
+            "external_axis_limits": {
+                "e1": { "min": -180.0, "max": 180.0 }
+            }
         })";
     }
+
+    const MapperConfig loaded_commented_mapper = load_mapper_config(commented_mapper_path.string());
+    ASSERT_EQ(loaded_commented_mapper.external_joint_map.at("pos_table_1"), "E1");
+    ASSERT_EQ(loaded_commented_mapper.external_axis_map.at("E1").axis_id, "pos_table_1");
+    EXPECT_EQ(loaded_commented_mapper.external_axis_map.at("E1").type, ExternalAxisType::REVOLUTE);
+    EXPECT_EQ(loaded_commented_mapper.external_axis_map.at("E1").direction, -1);
+    EXPECT_DOUBLE_EQ(loaded_commented_mapper.external_axis_map.at("E1").offset, 15.0);
 
     SemanticMapper custom_mapper(commented_mapper_path.string());
     JobValidator custom_validator(commented_validator_path.string());
     TemplateEngine engine(templates_root_path());
 
-    // min_weld_path_points=1 时单点 ROB-015 放行，0 点依旧被拦截
-    ASSERT_EQ(custom_mapper.map(one_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    // min_weld_path_points=1 时带完整已配置外部轴的单点 ROB-015 放行，0 点依旧被拦截
+    auto ext_one_pt_goal = make_goal("a2b4_ext_one_pt", true);
+    auto ext_one_pt_inst = make_follow_path_inst(
+        R"([{"position_m":[0.55,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],"external_axes":[{"axis_id":"pos_table_1","position":0.0}]}])");
+    ext_one_pt_inst.constraint_json = R"({"external_axis_binding_version":"cell01-binding-1.0"})";
+    ext_one_pt_goal.instructions.push_back(ext_one_pt_inst);
+    ASSERT_EQ(custom_mapper.map(ext_one_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
 
     auto zero_pt_goal = make_goal("a2b4_zero_pt", true);
-    zero_pt_goal.instructions.push_back(make_follow_path_inst("[]"));
+    auto zero_pt_inst = make_follow_path_inst("[]");
+    zero_pt_inst.constraint_json = R"({"external_axis_binding_version":"cell01-binding-1.0"})";
+    zero_pt_goal.instructions.push_back(zero_pt_inst);
     ASSERT_EQ(custom_mapper.map(zero_pt_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
 
@@ -1495,30 +1579,39 @@ TEST(KukaArcTechAdapterTest, ConfigurablePathPointsJointMappingAndJsonComments) 
     unmapped_joint_goal.instructions.push_back(make_joint_inst("inst_old_names"));
     EXPECT_EQ(custom_mapper.map(unmapped_joint_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
 
-    // 6 轴合法新名在 expected_joint_count=7 下应被 JobValidator 拦截
-    auto six_joint_goal = make_goal("a2b4_six_joints", true);
-    six_joint_goal.instructions.push_back(make_joint_inst(
-        "inst_j6",
+    // A2 = 1.57 rad (~90 deg) 未超全局 2*pi，但超过 A2 软限位 65 deg -> 被 JobValidator 拦截
+    auto a2_overlimit_goal = make_goal("a2b4_a2_over", true);
+    auto a2_over_inst = make_joint_inst(
+        "inst_j6_bad_a2",
         R"(["kr8_axis_1","kr8_axis_2","kr8_axis_3","kr8_axis_4","kr8_axis_5","kr8_axis_6"])",
-        R"([0.0, -0.5, 1.0, 0.0, 0.5, 0.0])"));
-    ASSERT_EQ(custom_mapper.map(six_joint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+        R"([0.0, 1.57, 1.0, 0.0, 0.5, 0.0])");
+    a2_over_inst.constraint_json = R"({"external_axis_binding_version":"cell01-binding-1.0"})";
+    a2_overlimit_goal.instructions.push_back(a2_over_inst);
+    ASSERT_EQ(custom_mapper.map(a2_overlimit_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+    EXPECT_NE(err_msg.find("A2"), std::string::npos) << err_msg;
 
-    // 7 轴合法新名（含外部轴 pos_table_1 -> E1 = 1.0 rad ≈ 57.296 deg）应打通映射、校验与 KRL 渲染
-    auto seven_joint_goal = make_goal("a2b4_seven_joints", true);
-    seven_joint_goal.instructions.push_back(make_joint_inst(
-        "inst_j7",
-        R"(["pos_table_1","kr8_axis_6","kr8_axis_5","kr8_axis_4","kr8_axis_3","kr8_axis_2","kr8_axis_1"])",
-        R"([1.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.25])"));
-    ASSERT_EQ(custom_mapper.map(seven_joint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+    // 6 轴乱序合法新名 + 已配置的外部轴 pos_table_1（A6 = 3.49 rad ≈ 200 deg）应打通映射、校验与 KRL 渲染
+    auto six_joint_goal = make_goal("a2b4_six_joints", true);
+    AtomicInst six_joint_inst;
+    six_joint_inst.instruction_id = "ROB-010";
+    six_joint_inst.instance_id = "inst_j6";
+    six_joint_inst.capability_id = "robot.motion.move_joint";
+    six_joint_inst.object_json = R"({"robot_id":"kuka_01"})";
+    six_joint_inst.parameter_json =
+        R"({"joint_names":["kr8_axis_6","kr8_axis_5","kr8_axis_4","kr8_axis_3","kr8_axis_2","kr8_axis_1"],)"
+        R"("target_rad":[3.4906585,0.0,0.0,0.0,-0.5,0.25],)"
+        R"("external_axes":[{"axis_id":"pos_table_1","position":0.5}],)"
+        R"("max_velocity_rad_s":1.0,"max_acceleration_rad_s2":5.0})";
+    six_joint_inst.constraint_json = R"({"external_axis_binding_version":"cell01-binding-1.0"})";
+    six_joint_goal.instructions.push_back(six_joint_inst);
+    ASSERT_EQ(custom_mapper.map(six_joint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
     ASSERT_EQ(custom_validator.validate_ir(ir, err_msg), ErrorCode::OK) << err_msg;
 
     ProgramPackage pkg;
     ASSERT_EQ(engine.render(ir, pkg, err_msg), ErrorCode::OK) << err_msg;
     EXPECT_NE(pkg.dat_content.find("A1 14.324"), std::string::npos) << pkg.dat_content;
-    EXPECT_NE(pkg.dat_content.find("A6 -28.648"), std::string::npos) << pkg.dat_content;
-    EXPECT_NE(pkg.dat_content.find(",E1 57.296,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"), std::string::npos)
-        << pkg.dat_content;
+    EXPECT_NE(pkg.dat_content.find("A6 200.0"), std::string::npos) << pkg.dat_content;
 }
 
 namespace {
@@ -1659,6 +1752,42 @@ TEST(KukaArcTechAdapterTest, JsonConfigLayerStrictReading) {
         [&] { utils::ConfigNode::load_file(tmp.write("[1, 2]")); }, "顶层必须为 JSON 对象");
 }
 
+namespace {
+
+nlohmann::json make_valid_mapper_test_json() {
+    return nlohmann::json{
+        {"program_name_prefix", "AI_"},
+        {"default_seam_id", 1},
+        {"tool_id_map", {{"welding_torch_01", 1}}},
+        {"frame_id_map", {{"base", 0}}},
+        {"recipe_wdat_map", {{"WELD_PROGRAM_01", "WDAT_DEMO_01"}}},
+        {"joint_axis_map",
+         {{"joint_1", "A1"},
+          {"joint_2", "A2"},
+          {"joint_3", "A3"},
+          {"joint_4", "A4"},
+          {"joint_5", "A5"},
+          {"joint_6", "A6"}}},
+    };
+}
+
+std::string dump_mapper_patch(const std::string &patch_json) {
+    nlohmann::json doc = make_valid_mapper_test_json();
+    const nlohmann::json patch = nlohmann::json::parse(patch_json);
+    for (const auto &[k, v] : patch.items()) {
+        doc[k] = v;
+    }
+    return doc.dump();
+}
+
+std::string dump_mapper_without_key(const std::string &key) {
+    nlohmann::json doc = make_valid_mapper_test_json();
+    doc.erase(key);
+    return doc.dump();
+}
+
+}  // namespace
+
 // validator.json / mapper.json 配置模块与 AdapterNode：配置非法时在构造期抛异常，节点启动即失败
 TEST(KukaArcTechAdapterTest, ConfigLoadingFailsFast) {
     TempConfigDir tmp("kuka_cfg_failfast");
@@ -1674,11 +1803,29 @@ TEST(KukaArcTechAdapterTest, ConfigLoadingFailsFast) {
     // 1. 仓库内默认配置可加载；同一份 vali_config 可同时交给 JobValidator 与 StaticChecker
     const vali_config shared = load_validator_config(validator_config_path());
     EXPECT_EQ(shared.wdat_allowlist.count("WDAT_DEMO_01"), 1u);
+    EXPECT_EQ(shared.joint_axis_limits.size(), 6u);
+    EXPECT_DOUBLE_EQ(shared.joint_axis_limits.at("A2").max, 65.0);
+    EXPECT_EQ(shared.external_axis_limits.size(), 2u);
+    EXPECT_DOUBLE_EQ(shared.external_axis_limits.at("E1").min, -180.0);
+    EXPECT_DOUBLE_EQ(shared.external_axis_limits.at("E2").max, 2000.0);
     EXPECT_NO_THROW({
         JobValidator v(shared);
         StaticChecker c(shared);
     });
-    EXPECT_NO_THROW(load_mapper_config(mapper_config_path()));
+    const MapperConfig raw_empty_mapper{};
+    EXPECT_TRUE(raw_empty_mapper.program_name_prefix.empty());
+    EXPECT_EQ(raw_empty_mapper.max_program_name_length, 24u);
+    EXPECT_EQ(raw_empty_mapper.default_seam_id, 0u);
+    EXPECT_TRUE(raw_empty_mapper.tool_id_map.empty());
+    EXPECT_TRUE(raw_empty_mapper.frame_id_map.empty());
+    EXPECT_TRUE(raw_empty_mapper.recipe_wdat_map.empty());
+    EXPECT_TRUE(raw_empty_mapper.joint_axis_map.empty());
+
+    const MapperConfig default_mapper = load_mapper_config(mapper_config_path());
+    EXPECT_EQ(default_mapper.max_program_name_length, 24u);
+    EXPECT_EQ(default_mapper.external_axis_binding_version, "mock-axis-binding-1.0");
+    EXPECT_EQ(default_mapper.external_joint_map.size(), 2u);
+    EXPECT_EQ(default_mapper.external_axis_map.size(), 2u);
     // 部分覆盖：未给出的字段保留默认值
     const vali_config partial = load_validator_config(tmp.write(R"({ "max_tool_id": 8 })"));
     EXPECT_EQ(partial.max_tool_id, 8);
@@ -1714,31 +1861,169 @@ TEST(KukaArcTechAdapterTest, ConfigLoadingFailsFast) {
     validator_error(R"({ "max_seam_id": 0 })", "'max_seam_id' 必须大于 0");
     validator_error(R"({ "allowed_measure_channels": [""] })", "不能包含空字符串");
 
-    // 5. mapper.json：未知字段、类型错误与非法映射项
+    // 5. mapper.json：核心必填字段缺失、未知字段（含仅归属 validator.json 的 max_program_name_length）、类型错误与非法映射项
+    mapper_error(dump_mapper_without_key("program_name_prefix"),
+                 "'program_name_prefix' 为必填字段");
+    mapper_error(dump_mapper_without_key("default_seam_id"),
+                 "'default_seam_id' 为必填字段");
+    mapper_error(dump_mapper_without_key("tool_id_map"), "'tool_id_map' 为必填字段");
+    mapper_error(dump_mapper_without_key("frame_id_map"), "'frame_id_map' 为必填字段");
+    mapper_error(dump_mapper_without_key("recipe_wdat_map"), "'recipe_wdat_map' 为必填字段");
+    mapper_error(dump_mapper_without_key("joint_axis_map"), "'joint_axis_map' 为必填字段");
+
+    mapper_error(dump_mapper_patch(R"({ "tool_map": {} })"), "'tool_map' 是未知字段");
+    mapper_error(dump_mapper_patch(R"({ "max_program_name_length": 24 })"),
+                 "'max_program_name_length' 是未知字段");
+    // 即使同时漏掉必填字段且拼错键名，也优先提示未知字段便于定位拼写错误
     mapper_error(R"({ "tool_map": {} })", "'tool_map' 是未知字段");
-    mapper_error(R"({ "program_name_prefix": 1 })", "'program_name_prefix' 应为字符串");
-    mapper_error(R"({ "default_seam_id": "1" })", "'default_seam_id'");
-    mapper_error(R"({ "max_program_name_length": 0 })", "'max_program_name_length'");
-    mapper_error(R"({ "tool_id_map": [1] })", "'tool_id_map' 应为对象");
-    mapper_error(R"({ "tool_id_map": { "welding_torch_01": "1" } })",
+    mapper_error(dump_mapper_patch(R"({ "program_name_prefix": 1 })"),
+                 "'program_name_prefix' 应为字符串");
+    mapper_error(dump_mapper_patch(R"({ "default_seam_id": "1" })"), "'default_seam_id'");
+    mapper_error(dump_mapper_patch(R"({ "tool_id_map": [1] })"), "'tool_id_map' 应为对象");
+    mapper_error(dump_mapper_patch(R"({ "tool_id_map": { "welding_torch_01": "1" } })"),
                  "'tool_id_map.welding_torch_01'");
-    mapper_error(R"({ "frame_id_map": { "base": -1 } })", "'frame_id_map.base' 编号不能为负数");
-    mapper_error(R"({ "frame_id_map": { "": 0 } })", "存在空键名");
-    mapper_error(R"({ "recipe_wdat_map": { "WELD_PROGRAM_01": "" } })",
+    mapper_error(dump_mapper_patch(R"({ "frame_id_map": { "base": -1 } })"),
+                 "'frame_id_map.base' 编号不能为负数");
+    mapper_error(dump_mapper_patch(R"({ "frame_id_map": { "": 0 } })"), "存在空键名");
+    mapper_error(dump_mapper_patch(R"({ "recipe_wdat_map": { "WELD_PROGRAM_01": "" } })"),
                  "'recipe_wdat_map.WELD_PROGRAM_01' 的 WDAT 名不能为空");
 
-    // 6. mapper.json：joint_axis_map 非法目标轴与大小写冲突
-    mapper_error(R"({ "joint_axis_map": { "j1": "A7" } })", "'joint_axis_map.j1' 的目标轴非法");
-    mapper_error(R"({ "joint_axis_map": { "j1": 7 } })", "'joint_axis_map.j1' 的目标轴非法");
-    mapper_error(R"({ "joint_axis_map": { "j1": true } })", "'joint_axis_map.j1' 的目标轴非法");
-    mapper_error(R"({ "joint_axis_map": { "": "A1" } })", "关节名不能为空");
-    mapper_error(R"({ "joint_axis_map": { "J1": "A1", "j1": "A2" } })", "仅大小写不同");
-    mapper_error(R"({ "joint_axis_map": [] })", "'joint_axis_map' 应为对象");
-    const MapperConfig axes = load_mapper_config(
-        tmp.write(R"({ "joint_axis_map": { "_comment": "说明", "J1": "A1", "j1": "a1", "j2": 2 } })"));
+    // 6. mapper.json：joint_axis_map 非法目标轴（含误填 E1）与大小写冲突
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "j1": "A7" } })"),
+                 "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "pos": "E1" } })"),
+                 "external_joint_map");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "j1": 7 } })"),
+                 "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "j1": true } })"),
+                 "'joint_axis_map.j1' 的目标轴非法");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "": "A1" } })"), "关节名不能为空");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": { "J1": "A1", "j1": "A2" } })"),
+                 "仅大小写不同");
+    mapper_error(dump_mapper_patch(R"({ "joint_axis_map": [] })"), "'joint_axis_map' 应为对象");
+    const MapperConfig axes = load_mapper_config(tmp.write(dump_mapper_patch(
+        R"({ "joint_axis_map": { "_comment": "说明", "J1": "A1", "j1": "a1", "j2": 2 } })")));
     EXPECT_EQ(axes.joint_axis_map.size(), 2u);
     EXPECT_EQ(axes.joint_axis_map.at("j1"), "A1");
     EXPECT_EQ(axes.joint_axis_map.at("j2"), "A2");
+
+    // 6b. mapper.json：external_joint_map / external_axis_map / binding_version 严格配对与校验
+    const MapperConfig empty_ext = load_mapper_config(
+        tmp.write(dump_mapper_patch(R"({ "external_joint_map": {}, "external_axis_map": {} })")));
+    EXPECT_TRUE(empty_ext.external_joint_map.empty());
+    EXPECT_TRUE(empty_ext.external_axis_map.empty());
+
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": {},
+          "external_axis_map": {}
+        })"),
+        "未配置外部轴时必须为空字符串");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 1, "offset": 0.0 } }
+        })"),
+        "'external_axis_binding_version' 配置了外部轴时不能为空");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "A1" },
+          "external_axis_map": {}
+        })"),
+        "external_joint_map 仅支持 E1~E6");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1", "pos_2": "e1" },
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 1, "offset": 0.0 } }
+        })"),
+        "重复映射到同一外部物理轴 E1");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "Pos_1": "E1", "pos_1": "E2" },
+          "external_axis_map": {
+            "E1": { "type": "revolute", "direction": 1, "offset": 0.0 },
+            "E2": { "type": "prismatic", "direction": 1, "offset": 0.0 }
+          }
+        })"),
+        "仅大小写不同");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "joint_1": "E1" },
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 1, "offset": 0.0 } }
+        })"),
+        "与 joint_axis_map 中的本体关节名冲突");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": {}
+        })"),
+        "未在 external_axis_map 中定义物理参数");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": {},
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 1, "offset": 0.0 } }
+        })"),
+        "未在 external_joint_map 中绑定");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": { "A1": { "type": "revolute", "direction": 1, "offset": 0.0 } }
+        })"),
+        "仅支持 E1~E6");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": { "E1": { "type": "helical", "direction": 1, "offset": 0.0 } }
+        })"),
+        "'external_axis_map.E1.type'");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 0, "offset": 0.0 } }
+        })"),
+        "仅允许 1 或 -1");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": { "E1": { "type": "revolute", "direction": 1 } }
+        })"),
+        "'external_axis_map.E1.offset' 为必填字段");
+    mapper_error(
+        dump_mapper_patch(R"({
+          "external_axis_binding_version": "v1",
+          "external_joint_map": { "pos_1": "E1" },
+          "external_axis_map": {
+            "E1": { "type": "revolute", "direction": 1, "offset": 0.0, "extra": 1 }
+          }
+        })"),
+        "'external_axis_map.E1.extra' 是未知字段");
+
+    // 6c. validator.json：joint_axis_limits 与 external_axis_limits 校验
+    validator_error(R"({ "joint_axis_limits": { "E1": { "min": -90, "max": 90 } } })",
+                    "仅支持 A1~A6");
+    validator_error(R"({ "external_axis_limits": { "A1": { "min": -90, "max": 90 } } })",
+                    "仅支持 E1~E6");
+    validator_error(R"({ "joint_axis_limits": { "A1": { "min": 90, "max": -90 } } })",
+                    "必须小于 max");
+    validator_error(R"({ "external_axis_limits": { "E1": { "min": 0 } } })",
+                    "'external_axis_limits.E1.max' 为必填字段");
+    validator_error(
+        R"({ "external_axis_limits": { "E1": { "min": 0, "max": 100, "unit": "mm" } } })",
+        "'external_axis_limits.E1.unit' 是未知字段");
+    validator_error(
+        R"({ "joint_axis_limits": { "A1": { "min": -90, "max": 90 }, "a1": { "min": -90, "max": 90 } } })",
+        "轴键重复");
 
     // 7. AdapterNode：配置非法时节点构造期直接失败
     struct RclcppSession {
@@ -2038,8 +2323,8 @@ TEST(KukaArcTechAdapterTest, AdapterNodeWireStatusBroadcastAndManualExportContra
 
     // 提交 Manual 模式 dry_run=true 作业：导出后内部切换为 WAITING_OPERATOR，对外必须转换为 UNKNOWN
     auto goal = make_goal("manual_wire_job", true);
-    goal.instructions.push_back(make_joint_inst("inst_mw_1"));
-    goal.instructions.push_back(make_linear_inst("inst_mw_2"));
+    goal.instructions.push_back(make_default_v210_joint_inst("inst_mw_1"));
+    goal.instructions.push_back(make_default_v210_linear_inst("inst_mw_2"));
 
     auto gh_future = action_client->async_send_goal(goal);
     ASSERT_EQ(gh_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -2102,4 +2387,376 @@ TEST(KukaArcTechAdapterTest, AdapterNodeWireStatusBroadcastAndManualExportContra
     EXPECT_FALSE(statuses.back().controller_connected);
     EXPECT_EQ(statuses.back().program_state, "UNKNOWN");
     EXPECT_EQ(statuses.back().weld_state, "OFF");
+}
+
+namespace {
+
+MapperConfig make_v210_two_ext_axis_mapper_config() {
+    MapperConfig cfg = load_mapper_config(mapper_config_path());
+    cfg.external_axis_binding_version = "mock-axis-binding-1.0";
+    cfg.external_joint_map = {
+        {"positioner_01.rotation", "E1"},
+        {"linear_track_01.translation", "E2"},
+    };
+
+    ExternalAxisSpec e1_spec;
+    e1_spec.krl_axis = "E1";
+    e1_spec.axis_id = "positioner_01.rotation";
+    e1_spec.type = ExternalAxisType::REVOLUTE;
+    e1_spec.direction = -1;
+    e1_spec.offset = 10.0;
+
+    ExternalAxisSpec e2_spec;
+    e2_spec.krl_axis = "E2";
+    e2_spec.axis_id = "linear_track_01.translation";
+    e2_spec.type = ExternalAxisType::PRISMATIC;
+    e2_spec.direction = 1;
+    e2_spec.offset = 100.0;
+
+    cfg.external_axis_map = {
+        {"E1", e1_spec},
+        {"E2", e2_spec},
+    };
+    return cfg;
+}
+
+std::string make_default_ext_constraint_json(const std::string &binding_version) {
+    return std::string(R"({"settle_duration_ms":200,"external_axis_binding_version":")") +
+           binding_version +
+           R"(","external_axis_limits":[)"
+           R"({"axis_id":"positioner_01.rotation","position_min":-1.5,"position_max":1.5,)"
+           R"("max_velocity":0.25,"max_acceleration":0.5,"position_tolerance":0.01,"settle_velocity":0.01},)"
+           R"({"axis_id":"linear_track_01.translation","position_min":0.0,"position_max":1.8,)"
+           R"("max_velocity":0.1,"max_acceleration":0.2,"position_tolerance":0.001,"settle_velocity":0.001}]})";
+}
+
+AtomicInst make_ext_joint_inst(
+    const std::string &inst_id,
+    const std::string &external_axes_json,
+    const std::string &constraint_json) {
+    AtomicInst inst;
+    inst.instruction_id = "ROB-010";
+    inst.instance_id = inst_id;
+    inst.capability_id = "robot.motion.move_joint";
+    inst.object_json = R"({"object_id":"robot_tcp"})";
+    inst.parameter_json =
+        R"({"joint_names":["joint_1","joint_2","joint_3","joint_4","joint_5","joint_6"],)"
+        R"("target_rad":[0.0,-0.7,1.2,0.0,1.05,0.0],)"
+        R"("max_velocity_rad_s":0.5,"max_acceleration_rad_s2":1.0,)"
+        R"("external_axes":)" +
+        external_axes_json + "}";
+    inst.constraint_json = constraint_json;
+    return inst;
+}
+
+AtomicInst make_ext_linear_inst(
+    const std::string &inst_id,
+    const std::string &external_axes_json,
+    const std::string &constraint_json) {
+    AtomicInst inst = make_linear_inst(inst_id);
+    if (!external_axes_json.empty()) {
+        inst.parameter_json =
+            R"({"target_pose":{"position_m":[0.45,0.1,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+            R"("speed_m_s":0.12,"acceleration_m_s2":0.3,"external_axes":)" +
+            external_axes_json + "}";
+    }
+    inst.constraint_json = constraint_json;
+    return inst;
+}
+
+}  // namespace
+
+// V2.10 阶段二：外部轴语义映射、SI->KRL 换算与 AX-T01 ~ AX-T06 准入校验回归单测
+TEST(KukaArcTechAdapterTest, ExternalAxisMappingAndValidationAXT01ToAXT06) {
+    JobValidator validator(validator_config_path());
+    std::string err_msg;
+
+    // 1. AX-T01：未配置外部轴的纯 6 轴工作站下原 V2.9 完整 8 步焊接序列直接通过，且拒绝意外下发的外部轴字段
+    {
+        MapperConfig six_axis_cfg = load_mapper_config(mapper_config_path());
+        six_axis_cfg.external_axis_binding_version.clear();
+        six_axis_cfg.external_joint_map.clear();
+        six_axis_cfg.external_axis_map.clear();
+        SemanticMapper mapper6(six_axis_cfg);
+        auto goal6 = make_goal("ax_t01_six_axis_8step", true);
+        goal6.instructions.push_back(make_joint_inst("s01"));
+        goal6.instructions.push_back(make_linear_inst("s02"));
+        goal6.instructions.push_back(make_recipe_inst("WELD_PROGRAM_01"));
+        goal6.instructions.push_back(make_arc_start_inst());
+        goal6.instructions.push_back(make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])",
+            "s05",
+            0.02));
+        goal6.instructions.push_back(make_measure_inst());
+        goal6.instructions.push_back(make_arc_stop_inst());
+        goal6.instructions.push_back(make_linear_inst("s08"));
+
+        KukaArcTechJobIR ir6;
+        ASSERT_EQ(mapper6.map(goal6, ir6, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_TRUE(ir6.external_axis_binding_version.empty());
+        EXPECT_TRUE(ir6.active_external_axes.empty());
+        EXPECT_EQ(validator.validate_ir(ir6, err_msg), ErrorCode::OK) << err_msg;
+
+        auto bad_ext_on_6 = make_goal("ax_t01_unexpected_ext", true);
+        bad_ext_on_6.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5}])",
+            R"({"external_axis_binding_version":"mock-axis-binding-1.0"})"));
+        EXPECT_EQ(mapper6.map(bad_ext_on_6, ir6, err_msg), ErrorCode::KA_JOB_INVALID);
+
+        auto bad_ver_on_6 = make_goal("ax_t01_unexpected_ver", true);
+        bad_ver_on_6.instructions.push_back(make_joint_inst(
+            "s01",
+            R"(["A1","A2","A3","A4","A5","A6"])",
+            R"([0.1,-0.5,1.0,0.0,0.5,0.0])",
+            1.0,
+            5.0,
+            0,
+            R"({"external_axis_binding_version":"mock-axis-binding-1.0"})"));
+        ASSERT_EQ(mapper6.map(bad_ver_on_6, ir6, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir6, err_msg), ErrorCode::KA_JOB_INVALID);
+    }
+
+    SemanticMapper ext_mapper(make_v210_two_ext_axis_mapper_config());
+    const std::string valid_c_json = make_default_ext_constraint_json("mock-axis-binding-1.0");
+    const std::string min_c_json = R"({"external_axis_binding_version":"mock-axis-binding-1.0"})";
+
+    // 2. 合法 V2.10 外部轴完整 8 步序列（覆盖方向 -1 + 零偏换算、做法 A 可选动态限位、路径点轴数组乱序等价及非运动 WLD 步骤兼容）
+    {
+        auto goal8 = make_goal("v210_ext_8step", true);
+        goal8.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}])",
+            valid_c_json));
+        // s02 省略 external_axis_limits，验证做法 A 自动回退使用 validator.json 本地软限位
+        goal8.instructions.push_back(make_ext_linear_inst(
+            "s02",
+            R"([{"axis_id":"positioner_01.rotation","position":0.55},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.25}])",
+            min_c_json));
+        goal8.instructions.push_back(make_recipe_inst("WELD_PROGRAM_01"));
+        goal8.instructions.push_back(make_arc_start_inst());
+        // s05 两个路径点内 external_axes 顺序相反（[E1,E2] vs [E2,E1]），集合一致应合法通过
+        auto fp_inst = make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+            R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.55},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.25}]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+            R"("external_axes":[{"axis_id":"linear_track_01.translation","position":1.35},)"
+            R"({"axis_id":"positioner_01.rotation","position":0.65}]}])",
+            "s05",
+            0.02);
+        fp_inst.constraint_json = valid_c_json;
+        goal8.instructions.push_back(fp_inst);
+        goal8.instructions.push_back(make_measure_inst());
+        goal8.instructions.push_back(make_arc_stop_inst());
+        goal8.instructions.push_back(make_ext_linear_inst(
+            "s08",
+            R"([{"axis_id":"positioner_01.rotation","position":0.65},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.35}])",
+            valid_c_json));
+
+        KukaArcTechJobIR ir8;
+        ASSERT_EQ(ext_mapper.map(goal8, ir8, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(ir8.external_axis_binding_version, "mock-axis-binding-1.0");
+        ASSERT_EQ(ir8.active_external_axes.size(), 2u);
+        EXPECT_EQ(ir8.active_external_axes[0].krl_axis, "E1");
+        EXPECT_EQ(ir8.active_external_axes[1].krl_axis, "E2");
+
+        const auto &s01 = std::get<MoveJointStep>(ir8.steps[0].payload);
+        ASSERT_EQ(s01.external_axes.size(), 2u);
+        // E1: direction=-1, scale=180/pi, offset=10.0 => -0.5 * 180 / pi + 10.0 = -18.6478897565 deg
+        EXPECT_NEAR(s01.external_axes[0].position_krl, -18.6478897565, 1e-6);
+        // E2: direction=+1, scale=1000, offset=100.0 => 1.2 * 1000 + 100.0 = 1300.0 mm
+        EXPECT_DOUBLE_EQ(s01.external_axes[1].position_krl, 1300.0);
+
+        utils::KrlE6AxisDeg resolved_e6{};
+        ASSERT_TRUE(utils::resolve_krl_e6axis_deg(s01, resolved_e6, err_msg)) << err_msg;
+        EXPECT_TRUE(resolved_e6.e_filled[0]);
+        EXPECT_TRUE(resolved_e6.e_filled[1]);
+        EXPECT_FALSE(resolved_e6.e_filled[2]);
+        EXPECT_NEAR(resolved_e6.e[0], -18.6478897565, 1e-6);
+        EXPECT_DOUBLE_EQ(resolved_e6.e[1], 1300.0);
+
+        EXPECT_EQ(validator.validate_ir(ir8, err_msg), ErrorCode::OK) << err_msg;
+    }
+
+    // 3. AX-T02：未知 axis_id、重复 axis_id、AxisTarget 多余字段及错误嵌套位置整批拒绝
+    {
+        KukaArcTechJobIR ir;
+        auto unknown_goal = make_goal("ax_t02_unknown", true);
+        unknown_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"E1","position":0.5},{"axis_id":"linear_track_01.translation","position":1.2}])",
+            min_c_json));
+        EXPECT_EQ(ext_mapper.map(unknown_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+        auto dup_goal = make_goal("ax_t02_duplicate", true);
+        dup_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"positioner_01.rotation","position":0.6}])",
+            min_c_json));
+        EXPECT_EQ(ext_mapper.map(dup_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+        auto extra_field_goal = make_goal("ax_t02_extra_key", true);
+        extra_field_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5,"unit":"rad"},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}])",
+            min_c_json));
+        EXPECT_EQ(ext_mapper.map(extra_field_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+        auto top_level_fp_goal = make_goal("ax_t02_fp_top_level", true);
+        AtomicInst bad_fp = make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])");
+        bad_fp.parameter_json =
+            R"({"waypoints":[{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}],)"
+            R"("speed_m_s":0.02,"external_axes":[{"axis_id":"positioner_01.rotation","position":0.5}]})";
+        bad_fp.constraint_json = min_c_json;
+        top_level_fp_goal.instructions.push_back(bad_fp);
+        EXPECT_EQ(ext_mapper.map(top_level_fp_goal, ir, err_msg), ErrorCode::KA_JOB_INVALID);
+    }
+
+    // 4. AX-T03：运动指令省略已配置的全部或部分外部轴时拒绝（禁止隐式置零）
+    {
+        KukaArcTechJobIR ir;
+        auto omit_all_lin = make_goal("ax_t03_omit_all", true);
+        omit_all_lin.instructions.push_back(make_ext_linear_inst("s01", "", min_c_json));
+        ASSERT_EQ(ext_mapper.map(omit_all_lin, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("省略了已配置的外部轴"), std::string::npos) << err_msg;
+
+        auto omit_e2_lin = make_goal("ax_t03_omit_e2", true);
+        omit_e2_lin.instructions.push_back(make_ext_linear_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5}])",
+            min_c_json));
+        ASSERT_EQ(ext_mapper.map(omit_e2_lin, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("linear_track_01.translation"), std::string::npos) << err_msg;
+    }
+
+    // 5. AX-T04：本地软限位越界、动态收紧限位越界、TIGHTEN_ONLY 防放宽以及标定偏置无交集拒绝
+    {
+        KukaArcTechJobIR ir;
+        // 5a. 无动态限位时，E2 = 2.0 m -> 2000 + 100 = 2100 mm > validator.json E2.max (2000 mm)
+        auto local_over = make_goal("ax_t04_local_over", true);
+        local_over.instructions.push_back(make_ext_linear_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":2.0}])",
+            min_c_json));
+        ASSERT_EQ(ext_mapper.map(local_over, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("E2"), std::string::npos) << err_msg;
+
+        // 5b. 动态限位将 E1 收紧到 [-0.2, 0.2] rad（换算后 [-1.4592, 21.4592] deg），目标 0.5 rad（-18.6479 deg）被拒
+        const std::string tight_c_json =
+            R"({"external_axis_binding_version":"mock-axis-binding-1.0","external_axis_limits":[)"
+            R"({"axis_id":"positioner_01.rotation","position_min":-0.2,"position_max":0.2,)"
+            R"("max_velocity":0.25,"max_acceleration":0.5,"position_tolerance":0.01,"settle_velocity":0.01}]})";
+        auto tight_over = make_goal("ax_t04_tight_over", true);
+        tight_over.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.0}])",
+            tight_c_json));
+        ASSERT_EQ(ext_mapper.map(tight_over, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("positioner_01.rotation"), std::string::npos) << err_msg;
+
+        // 5c. 动态限位试图放宽 E2 到 [0.0, 5.0] m（[100, 5100] mm），交集仍受本地 2000 mm 限制，目标 2.5 m 被拒
+        const std::string wide_c_json =
+            R"({"external_axis_binding_version":"mock-axis-binding-1.0","external_axis_limits":[)"
+            R"({"axis_id":"linear_track_01.translation","position_min":0.0,"position_max":5.0,)"
+            R"("max_velocity":0.1,"max_acceleration":0.2,"position_tolerance":0.001,"settle_velocity":0.001}]})";
+        auto wide_over = make_goal("ax_t04_no_widen", true);
+        wide_over.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.2},)"
+            R"({"axis_id":"linear_track_01.translation","position":2.5}])",
+            wide_c_json));
+        ASSERT_EQ(ext_mapper.map(wide_over, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+
+        // 5d. 动态限位区间 [-2.0, -0.5] m 换算为 [-1900, -400] mm，与本地 E2 [0, 2000] mm 无交集
+        const std::string disjoint_c_json =
+            R"({"external_axis_binding_version":"mock-axis-binding-1.0","external_axis_limits":[)"
+            R"({"axis_id":"linear_track_01.translation","position_min":-2.0,"position_max":-0.5,)"
+            R"("max_velocity":0.1,"max_acceleration":0.2,"position_tolerance":0.001,"settle_velocity":0.001}]})";
+        auto disjoint_goal = make_goal("ax_t04_disjoint", true);
+        disjoint_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.2},)"
+            R"({"axis_id":"linear_track_01.translation","position":-1.0}])",
+            disjoint_c_json));
+        ASSERT_EQ(ext_mapper.map(disjoint_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("无交集"), std::string::npos) << err_msg;
+    }
+
+    // 6. AX-T05：ROB-015 某路径点缺失 external_axes 或轴 ID 集合不完整
+    {
+        KukaArcTechJobIR ir;
+        auto fp_missing_wp1 = make_goal("ax_t05_missing_wp1", true);
+        auto inst1 = make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+            R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])");
+        inst1.constraint_json = min_c_json;
+        fp_missing_wp1.instructions.push_back(inst1);
+        ASSERT_EQ(ext_mapper.map(fp_missing_wp1, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("waypoints[1]"), std::string::npos) << err_msg;
+
+        auto fp_partial_wp1 = make_goal("ax_t05_partial_wp1", true);
+        auto inst2 = make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+            R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+            R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.6}]}])");
+        inst2.constraint_json = min_c_json;
+        fp_partial_wp1.instructions.push_back(inst2);
+        ASSERT_EQ(ext_mapper.map(fp_partial_wp1, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("linear_track_01.translation"), std::string::npos) << err_msg;
+    }
+
+    // 7. AX-T06：运动步骤缺失 external_axis_binding_version 或任意步骤绑定版本不匹配时拒绝
+    {
+        KukaArcTechJobIR ir;
+        auto missing_ver_goal = make_goal("ax_t06_missing_ver", true);
+        missing_ver_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}])",
+            R"({"settle_duration_ms":200})"));
+        ASSERT_EQ(ext_mapper.map(missing_ver_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("external_axis_binding_version"), std::string::npos) << err_msg;
+
+        auto mismatch_ver_goal = make_goal("ax_t06_mismatch_ver", true);
+        mismatch_ver_goal.instructions.push_back(make_ext_joint_inst(
+            "s01",
+            R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+            R"({"axis_id":"linear_track_01.translation","position":1.2}])",
+            R"({"external_axis_binding_version":"mock-axis-binding-2.0"})"));
+        ASSERT_EQ(ext_mapper.map(mismatch_ver_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+        EXPECT_NE(err_msg.find("mock-axis-binding-2.0"), std::string::npos) << err_msg;
+
+        auto wld_conflict_ver_goal = make_goal("ax_t06_wld_mismatch", true);
+        AtomicInst bad_recipe = make_recipe_inst("WELD_PROGRAM_01");
+        bad_recipe.constraint_json = R"({"external_axis_binding_version":"stale-binding-0.9"})";
+        wld_conflict_ver_goal.instructions.push_back(bad_recipe);
+        ASSERT_EQ(ext_mapper.map(wld_conflict_ver_goal, ir, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
+    }
 }

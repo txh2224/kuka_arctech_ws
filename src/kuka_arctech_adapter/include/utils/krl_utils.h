@@ -17,7 +17,7 @@ constexpr std::size_t kKrlBaseAxisCount = 6;
 constexpr std::size_t kKrlExternalAxisCount = 6;
 constexpr std::size_t kMaxKrlE6AxisSlots = kKrlBaseAxisCount + kKrlExternalAxisCount;
 
-// KUKA E6AXIS 关节角（单位：deg），A1~A6 为本体 6 轴，E1~E6 为外部附加轴
+// KUKA E6AXIS 轴目标：A1~A6 为本体 6 轴（deg），E1~E6 为外部附加轴（KUKA 原生单位：旋转 deg / 直线 mm）
 struct KrlE6AxisDeg {
     std::array<double, kKrlBaseAxisCount> a{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     std::array<double, kKrlExternalAxisCount> e{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -78,6 +78,19 @@ bool resolve_krl_joint_axes_deg(
     const std::array<double, 6> &target_rad,
     std::array<double, 6> &out_axis_deg,
     std::string &error_message);
+
+// 外部轴 SI 单位与 KUKA 原生单位的比例因子（revolute: rad->deg, prismatic: m->mm）
+double external_axis_si_to_krl_scale(ExternalAxisType type);
+
+// 外部轴正向换算（SI -> KUKA 原生单位：q_krl = direction * scale * q_si + offset）
+double external_axis_si_to_krl(const ExternalAxisSpec &spec, double value_si);
+
+// 外部轴反向换算（KUKA 原生单位 -> SI：q_si = direction * (q_krl - offset) / scale）
+double external_axis_krl_to_si(const ExternalAxisSpec &spec, double value_krl);
+
+// 外部轴 KUKA 原生单位名称（"deg" / "mm"）与 SI 单位名称（"rad" / "m"）
+const char *external_axis_krl_unit(ExternalAxisType type);
+const char *external_axis_si_unit(ExternalAxisType type);
 
 }  // namespace utils
 

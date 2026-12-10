@@ -5,8 +5,10 @@
 #include "utils/krl_utils.h"
 #include "utils/pose_conversion.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -116,10 +118,243 @@ void append_sanitized_identifier(const std::string &src, std::string &out) {
     }
 }
 
+bool extract_required_finite_double(
+    const nlohmann::json &obj,
+    const std::string &key,
+    const std::string &field_label,
+    double &out,
+    std::string &error_message) {
+    if (!obj.contains(key)) {
+        error_message = "缺少 " + field_label + "。";
+        return false;
+    }
+    if (!obj.at(key).is_number()) {
+        error_message = field_label + " 类型错误（必须为数值）。";
+        return false;
+    }
+    out = obj.at(key).get<double>();
+    if (!std::isfinite(out)) {
+        error_message = field_label + " 包含非法浮点值（NaN 或 Inf）。";
+        return false;
+    }
+    return true;
+}
+
+// 按 mapper.json 查找逻辑外部轴对应的物理轴标定参数与 E1~E6 槽位下标（0~5）
+bool resolve_configured_external_axis(
+    const std::string &axis_id,
+    const MapperConfig &config,
+    const ExternalAxisSpec *&out_spec,
+    std::size_t &out_ext_idx,
+    std::string &error_message) {
+    if (config.external_joint_map.empty()) {
+        error_message = "当前工作站未配置外部轴，但指令下发了外部轴 '" + axis_id + "'。";
+        return false;
+    }
+    const auto map_it = config.external_joint_map.find(axis_id);
+    if (map_it == config.external_joint_map.end() || map_it->second.empty()) {
+        error_message = "未在 mapper.json 的 external_joint_map 中注册外部轴映射：" + axis_id;
+        return false;
+    }
+    const std::string &krl_axis = map_it->second;
+    const int slot = utils::parse_canonical_krl_axis_slot(krl_axis);
+    if (slot < static_cast<int>(utils::kKrlBaseAxisCount) ||
+        slot >= static_cast<int>(utils::kMaxKrlE6AxisSlots)) {
+        error_message = "external_joint_map 目标轴名非法：" + krl_axis;
+        return false;
+    }
+    const auto spec_it = config.external_axis_map.find(krl_axis);
+    if (spec_it == config.external_axis_map.end()) {
+        error_message = "external_axis_map 中缺少外部物理轴定义：" + krl_axis;
+        return false;
+    }
+    out_spec = &spec_it->second;
+    out_ext_idx = static_cast<std::size_t>(slot) - utils::kKrlBaseAxisCount;
+    return true;
+}
+
+// 解析 V2.10 AxisTarget[]（严格限定 {axis_id, position}，拦截未知/重复轴并完成 SI -> KUKA 换算）
+ErrorCode map_external_axes_array(
+    const nlohmann::json &container,
+    const std::string &field_label,
+    const MapperConfig &config,
+    std::vector<ExternalAxisTarget> &out_targets,
+    std::string &error_message) {
+    out_targets.clear();
+    if (!container.contains("external_axes")) {
+        return ErrorCode::OK;
+    }
+    const auto &arr = container.at("external_axes");
+    if (!arr.is_array()) {
+        error_message = field_label + " 必须为 JSON 数组。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    if (config.external_joint_map.empty()) {
+        error_message = "当前工作站未配置外部轴，不支持下发 " + field_label + "。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+
+    out_targets.reserve(arr.size());
+    std::array<bool, utils::kKrlExternalAxisCount> used_ext_slots{};
+    used_ext_slots.fill(false);
+
+    for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+        const auto &item = arr[idx];
+        const std::string item_label = field_label + "[" + std::to_string(idx) + "]";
+        if (!item.is_object()) {
+            error_message = item_label + " 必须为 JSON 对象。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        for (auto it = item.begin(); it != item.end(); ++it) {
+            if (it.key() != "axis_id" && it.key() != "position") {
+                error_message = item_label + " 包含未知字段：" + it.key();
+                return ErrorCode::KA_JOB_INVALID;
+            }
+        }
+
+        std::string axis_id;
+        double pos_si = 0.0;
+        if (!extract_required_string(
+                item, "axis_id", item_label + ".axis_id", axis_id, error_message) ||
+            !extract_required_finite_double(
+                item, "position", item_label + ".position", pos_si, error_message)) {
+            return ErrorCode::KA_JOB_INVALID;
+        }
+
+        const ExternalAxisSpec *spec = nullptr;
+        std::size_t ext_idx = 0;
+        if (!resolve_configured_external_axis(axis_id, config, spec, ext_idx, error_message)) {
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        if (used_ext_slots[ext_idx]) {
+            error_message = field_label + " 中存在重复的外部轴目标：" + axis_id +
+                            "（映射到 " + spec->krl_axis + "）。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        used_ext_slots[ext_idx] = true;
+
+        ExternalAxisTarget target;
+        target.axis_id = axis_id;
+        target.krl_axis = spec->krl_axis;
+        target.type = spec->type;
+        target.position_si = pos_si;
+        target.position_krl = utils::external_axis_si_to_krl(*spec, pos_si);
+        out_targets.push_back(std::move(target));
+    }
+    return ErrorCode::OK;
+}
+
+// 解析单步 constraint_json 中的外部轴绑定版本号与可选动态 AxisLimit[]（做法 A）
+ErrorCode map_step_external_axis_constraints(
+    const nlohmann::json &constraint_doc,
+    const MapperConfig &config,
+    JobStep &step,
+    std::string &error_message) {
+    if (constraint_doc.contains("external_axis_binding_version")) {
+        if (!extract_required_string(
+                constraint_doc,
+                "external_axis_binding_version",
+                "constraint_json.external_axis_binding_version",
+                step.external_axis_binding_version,
+                error_message)) {
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        step.has_external_axis_binding_version = true;
+    }
+
+    if (!constraint_doc.contains("external_axis_limits")) {
+        return ErrorCode::OK;
+    }
+    const auto &arr = constraint_doc.at("external_axis_limits");
+    if (!arr.is_array()) {
+        error_message = "constraint_json.external_axis_limits 必须为 JSON 数组。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    step.has_external_axis_limits = true;
+    if (arr.empty()) {
+        error_message =
+            "constraint_json.external_axis_limits 不能为空数组（若无动态外部轴限位请省略该字段）。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+
+    step.external_axis_limits.clear();
+    step.external_axis_limits.reserve(arr.size());
+    std::array<bool, utils::kKrlExternalAxisCount> used_ext_slots{};
+    used_ext_slots.fill(false);
+
+    for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+        const auto &item = arr[idx];
+        const std::string item_label =
+            "constraint_json.external_axis_limits[" + std::to_string(idx) + "]";
+        if (!item.is_object()) {
+            error_message = item_label + " 必须为 JSON 对象。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        for (auto it = item.begin(); it != item.end(); ++it) {
+            const std::string &k = it.key();
+            if (k != "axis_id" && k != "position_min" && k != "position_max" &&
+                k != "max_velocity" && k != "max_acceleration" &&
+                k != "position_tolerance" && k != "settle_velocity") {
+                error_message = item_label + " 包含未知字段：" + k;
+                return ErrorCode::KA_JOB_INVALID;
+            }
+        }
+
+        ExternalAxisLimitConstraint lim;
+        if (!extract_required_string(
+                item, "axis_id", item_label + ".axis_id", lim.axis_id, error_message) ||
+            !extract_required_finite_double(
+                item, "position_min", item_label + ".position_min", lim.position_min_si, error_message) ||
+            !extract_required_finite_double(
+                item, "position_max", item_label + ".position_max", lim.position_max_si, error_message) ||
+            !extract_required_finite_double(
+                item, "max_velocity", item_label + ".max_velocity", lim.max_velocity_si, error_message) ||
+            !extract_required_finite_double(
+                item, "max_acceleration", item_label + ".max_acceleration", lim.max_acceleration_si, error_message) ||
+            !extract_required_finite_double(
+                item, "position_tolerance", item_label + ".position_tolerance", lim.position_tolerance_si, error_message) ||
+            !extract_required_finite_double(
+                item, "settle_velocity", item_label + ".settle_velocity", lim.settle_velocity_si, error_message)) {
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        if (lim.position_min_si > lim.position_max_si) {
+            error_message = item_label + " 的 position_min 不能大于 position_max。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        if (lim.max_velocity_si <= 0.0 || lim.max_acceleration_si <= 0.0 ||
+            lim.position_tolerance_si <= 0.0 || lim.settle_velocity_si <= 0.0) {
+            error_message = item_label +
+                            " 的速度、加速度、位置容差与停稳速度约束必须全部大于 0。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+
+        const ExternalAxisSpec *spec = nullptr;
+        std::size_t ext_idx = 0;
+        if (!resolve_configured_external_axis(lim.axis_id, config, spec, ext_idx, error_message)) {
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        if (used_ext_slots[ext_idx]) {
+            error_message = "constraint_json.external_axis_limits 中存在重复的外部轴：" +
+                            lim.axis_id + "（映射到 " + spec->krl_axis + "）。";
+            return ErrorCode::KA_JOB_INVALID;
+        }
+        used_ext_slots[ext_idx] = true;
+
+        lim.krl_axis = spec->krl_axis;
+        lim.type = spec->type;
+        const double bound_a = utils::external_axis_si_to_krl(*spec, lim.position_min_si);
+        const double bound_b = utils::external_axis_si_to_krl(*spec, lim.position_max_si);
+        lim.position_min_krl = std::min(bound_a, bound_b);
+        lim.position_max_krl = std::max(bound_a, bound_b);
+        step.external_axis_limits.push_back(std::move(lim));
+    }
+    return ErrorCode::OK;
+}
+
 // ROB-010 (robot.motion.move_joint) 参数解析与关节轴名语义映射
 ErrorCode map_move_joint_payload(
     const nlohmann::json &param_json,
-    const std::unordered_map<std::string, std::string> &joint_axis_map,
+    const MapperConfig &config,
     MoveJointStep &payload,
     std::string &error_message) {
     if (!param_json.contains("joint_names") ||
@@ -165,8 +400,8 @@ ErrorCode map_move_joint_payload(
             error_message = "joint_names 包含空关节名。";
             return ErrorCode::KA_JOB_INVALID;
         }
-        const auto axis_it = joint_axis_map.find(utils::to_lower_ascii(joint_name));
-        if (axis_it == joint_axis_map.end() || axis_it->second.empty()) {
+        const auto axis_it = config.joint_axis_map.find(utils::to_lower_ascii(joint_name));
+        if (axis_it == config.joint_axis_map.end() || axis_it->second.empty()) {
             error_message = "未在 mapper.json 的 joint_axis_map 中注册关节名映射：" + joint_name;
             return ErrorCode::KA_JOB_INVALID;
         }
@@ -187,6 +422,11 @@ ErrorCode map_move_joint_payload(
         payload.target_rad.push_back(rad_json[j].get<double>());
         payload.resolved_axes.push_back(JointAxisBinding{joint_name, axis_it->second});
     }
+    if (const auto err = map_external_axes_array(
+            param_json, "parameter_json.external_axes", config, payload.external_axes, error_message);
+        err != ErrorCode::OK) {
+        return err;
+    }
     if (param_json.contains("max_velocity_rad_s") &&
         param_json.at("max_velocity_rad_s").is_number()) {
         payload.max_velocity_rad_s = param_json.at("max_velocity_rad_s").get<double>();
@@ -201,6 +441,7 @@ ErrorCode map_move_joint_payload(
 // ROB-011 (robot.motion.move_linear) 参数解析
 ErrorCode map_move_linear_payload(
     const nlohmann::json &param_json,
+    const MapperConfig &config,
     MoveLinearStep &payload,
     std::string &error_message) {
     if (!param_json.contains("target_pose") ||
@@ -209,6 +450,16 @@ ErrorCode map_move_linear_payload(
             error_message = "缺少 target_pose。";
         }
         return ErrorCode::KA_JOB_INVALID;
+    }
+    if (param_json.at("target_pose").contains("external_axes")) {
+        error_message =
+            "move_linear 的 external_axes 必须定义在 parameter_json 顶层，不能嵌套在 target_pose 内。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    if (const auto err = map_external_axes_array(
+            param_json, "parameter_json.external_axes", config, payload.external_axes, error_message);
+        err != ErrorCode::OK) {
+        return err;
     }
     if (param_json.contains("speed_m_s") && param_json.at("speed_m_s").is_number()) {
         payload.speed_m_s = param_json.at("speed_m_s").get<double>();
@@ -223,19 +474,41 @@ ErrorCode map_move_linear_payload(
 // ROB-015 (robot.motion.follow_path) 参数解析
 ErrorCode map_follow_path_payload(
     const nlohmann::json &param_json,
+    const MapperConfig &config,
     FollowPathStep &payload,
     std::string &error_message) {
     if (!param_json.contains("waypoints") || !param_json.at("waypoints").is_array()) {
         error_message = "缺少 waypoints 数组。";
         return ErrorCode::KA_JOB_INVALID;
     }
-    payload.waypoints.reserve(param_json.at("waypoints").size());
-    for (const auto &wp : param_json.at("waypoints")) {
+    if (param_json.contains("external_axes")) {
+        error_message =
+            "follow_path 的 external_axes 必须定义在每个 waypoints[i] 元素内，不支持 parameter_json 顶层 external_axes。";
+        return ErrorCode::KA_JOB_INVALID;
+    }
+    const auto &waypoints_json = param_json.at("waypoints");
+    payload.waypoints.clear();
+    payload.waypoint_external_axes.clear();
+    payload.waypoints.reserve(waypoints_json.size());
+    payload.waypoint_external_axes.reserve(waypoints_json.size());
+    for (std::size_t wp_idx = 0; wp_idx < waypoints_json.size(); ++wp_idx) {
+        const auto &wp = waypoints_json[wp_idx];
         KukaPose pose;
         if (!parse_pose_json(wp, pose, error_message)) {
             return ErrorCode::KA_JOB_INVALID;
         }
+        std::vector<ExternalAxisTarget> wp_ext;
+        if (const auto err = map_external_axes_array(
+                wp,
+                "parameter_json.waypoints[" + std::to_string(wp_idx) + "].external_axes",
+                config,
+                wp_ext,
+                error_message);
+            err != ErrorCode::OK) {
+            return err;
+        }
         payload.waypoints.push_back(pose);
+        payload.waypoint_external_axes.push_back(std::move(wp_ext));
     }
     if (param_json.contains("speed_m_s") && param_json.at("speed_m_s").is_number()) {
         payload.speed_m_s = param_json.at("speed_m_s").get<double>();
@@ -389,7 +662,7 @@ ErrorCode SemanticMapper::map_instruction_payload(
     if (capability_id == "robot.motion.move_joint") {
         MoveJointStep payload;
         if (const auto err =
-                map_move_joint_payload(param_json, config_.joint_axis_map, payload, error_message);
+                map_move_joint_payload(param_json, config_, payload, error_message);
             err != ErrorCode::OK) {
             return err;
         }
@@ -403,7 +676,7 @@ ErrorCode SemanticMapper::map_instruction_payload(
             return err;
         }
         MoveLinearStep payload;
-        if (const auto err = map_move_linear_payload(param_json, payload, error_message);
+        if (const auto err = map_move_linear_payload(param_json, config_, payload, error_message);
             err != ErrorCode::OK) {
             return err;
         }
@@ -417,7 +690,7 @@ ErrorCode SemanticMapper::map_instruction_payload(
             return err;
         }
         FollowPathStep payload;
-        if (const auto err = map_follow_path_payload(param_json, payload, error_message);
+        if (const auto err = map_follow_path_payload(param_json, config_, payload, error_message);
             err != ErrorCode::OK) {
             return err;
         }
@@ -474,6 +747,17 @@ ErrorCode SemanticMapper::map(
     ir.trace_id = goal.trace_id;
     ir.program_name = make_program_name(goal.job_id);
     ir.dry_run = goal.dry_run;
+    if (!config_.external_axis_map.empty()) {
+        ir.external_axis_binding_version = config_.external_axis_binding_version;
+        ir.active_external_axes.reserve(config_.external_axis_map.size());
+        for (std::size_t ext_idx = 0; ext_idx < utils::kKrlExternalAxisCount; ++ext_idx) {
+            const std::string krl_axis = "E" + std::to_string(ext_idx + 1);
+            const auto spec_it = config_.external_axis_map.find(krl_axis);
+            if (spec_it != config_.external_axis_map.end()) {
+                ir.active_external_axes.push_back(spec_it->second);
+            }
+        }
+    }
     ir.steps.reserve(goal.instructions.size());
 
     for (std::size_t i = 0; i < goal.instructions.size(); ++i) {
@@ -508,6 +792,12 @@ ErrorCode SemanticMapper::map(
         if (constraint_doc.contains("settle_duration_ms") &&
             constraint_doc.at("settle_duration_ms").is_number_unsigned()) {
             step.settle_duration_ms = constraint_doc.at("settle_duration_ms").get<uint32_t>();
+        }
+        if (const auto err =
+                map_step_external_axis_constraints(constraint_doc, config_, step, error_message);
+            err != ErrorCode::OK) {
+            error_message = step_prefix + error_message;
+            return err;
         }
 
         if (const auto err = map_instruction_payload(

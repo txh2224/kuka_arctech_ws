@@ -37,6 +37,48 @@ void check_no_empty_string(
     }
 }
 
+// 读取 A1~A6 或 E1~E6 的逐轴软限位表 { "min": ..., "max": ... }
+std::unordered_map<std::string, AxisRangeLimit> read_axis_limits_map(
+    utils::ConfigNode limits_node,
+    bool is_external) {
+    std::unordered_map<std::string, AxisRangeLimit> out;
+    for (const auto &raw_axis : limits_node.keys()) {
+        const int slot = utils::parse_canonical_krl_axis_slot(raw_axis);
+        const bool valid_slot =
+            is_external ? (slot >= static_cast<int>(utils::kKrlBaseAxisCount) &&
+                           slot < static_cast<int>(utils::kMaxKrlE6AxisSlots))
+                        : (slot >= 0 && slot < static_cast<int>(utils::kKrlBaseAxisCount));
+        if (!valid_slot) {
+            limits_node.fail(
+                raw_axis,
+                is_external ? "不是合法的外部物理轴名（仅支持 E1~E6）。"
+                            : "不是合法的机械臂本体轴名（仅支持 A1~A6）。");
+        }
+        const std::string canonical_axis = utils::krl_axis_slot_name(slot);
+        if (out.find(canonical_axis) != out.end()) {
+            limits_node.fail(raw_axis,
+                             "与另一个仅大小写不同的轴键重复（" + canonical_axis + "）。");
+        }
+
+        utils::ConfigNode item = limits_node.section(raw_axis);
+        AxisRangeLimit lim{};
+        if (!item.read("min", lim.min)) {
+            item.fail("min", "为必填字段。");
+        }
+        if (!item.read("max", lim.max)) {
+            item.fail("max", "为必填字段。");
+        }
+        item.finish();
+
+        if (lim.min >= lim.max) {
+            item.fail("min", "必须小于 max。");
+        }
+        out.emplace(canonical_axis, lim);
+    }
+    limits_node.finish();
+    return out;
+}
+
 // 读取后对最终取值（含未在文件中给出的默认值）做合理性检查
 void check_values(const utils::ConfigNode &root, const vali_config &c) {
     if (c.max_program_name_length == 0) {
@@ -119,6 +161,14 @@ vali_config load_validator_config(const std::string &config_path) {
 
     root.read("wdat_allowlist", c.wdat_allowlist);
     root.read("allowed_measure_channels", c.allowed_measure_channels);
+    if (root.has("joint_axis_limits")) {
+        c.joint_axis_limits =
+            read_axis_limits_map(root.section("joint_axis_limits"), /*is_external=*/false);
+    }
+    if (root.has("external_axis_limits")) {
+        c.external_axis_limits =
+            read_axis_limits_map(root.section("external_axis_limits"), /*is_external=*/true);
+    }
 
     root.finish();
     check_values(root, c);
