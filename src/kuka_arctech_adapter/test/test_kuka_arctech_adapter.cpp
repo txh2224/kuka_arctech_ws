@@ -2760,3 +2760,232 @@ TEST(KukaArcTechAdapterTest, ExternalAxisMappingAndValidationAXT01ToAXT06) {
         EXPECT_EQ(validator.validate_ir(ir, err_msg), ErrorCode::KA_JOB_INVALID);
     }
 }
+
+// V2.10 阶段三：.dat E6AXIS/E6POS 外部轴渲染、artifact_manifest 绑定摘要与 1.1.0 结果契约（AX-T07）单测
+TEST(KukaArcTechAdapterTest, ExternalAxisDatRenderingManifestAndResultContractAXT07) {
+    JobValidator validator(validator_config_path());
+    TemplateEngine engine(templates_root_path());
+    StaticChecker checker(validator_config_path());
+    std::string err_msg;
+
+    // 1. 纯 6 轴工作站回归：.dat E1..E6 保持 0.0，manifest 与 result_json 不输出任何 external_axis_* 扩展字段
+    {
+        MapperConfig six_axis_cfg = load_mapper_config(mapper_config_path());
+        six_axis_cfg.external_axis_binding_version.clear();
+        six_axis_cfg.external_joint_map.clear();
+        six_axis_cfg.external_axis_map.clear();
+        SemanticMapper mapper6(six_axis_cfg);
+
+        auto goal6 = make_goal("stage3_six_axis_reg", true);
+        goal6.instructions.push_back(make_joint_inst("s01"));
+        goal6.instructions.push_back(make_linear_inst("s02"));
+        goal6.instructions.push_back(make_follow_path_inst(
+            R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]},)"
+            R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0]}])",
+            "s03",
+            0.02));
+
+        KukaArcTechJobIR ir6;
+        ASSERT_EQ(mapper6.map(goal6, ir6, err_msg), ErrorCode::OK) << err_msg;
+        ASSERT_EQ(validator.validate_ir(ir6, err_msg), ErrorCode::OK) << err_msg;
+
+        ProgramPackage pkg6;
+        ASSERT_EQ(engine.render(ir6, pkg6, err_msg), ErrorCode::OK) << err_msg;
+        EXPECT_NE(
+            pkg6.dat_content.find(",E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"),
+            std::string::npos);
+        ASSERT_EQ(
+            checker.check_and_build_manifest(
+                ir6, to_transport_mode_string(TransportMode::MOCK), pkg6, err_msg),
+            ErrorCode::OK)
+            << err_msg;
+        const auto manifest6 = nlohmann::json::parse(pkg6.manifest_json);
+        EXPECT_FALSE(manifest6.contains("external_axis_binding_version"));
+        EXPECT_FALSE(manifest6.contains("external_axes"));
+
+        auto transport6 = std::make_shared<MockKrcTransport>();
+        ProgramExecutor exec6(transport6, 5);
+        std::atomic<bool> stop_flag{false};
+        const ExecutionResult res6 = exec6.execute(ir6, stop_flag, nullptr, &pkg6);
+        ASSERT_EQ(res6.outcome, ExecutionOutcome::SUCCEEDED) << res6.message;
+        ASSERT_EQ(res6.error_code, ErrorCode::OK);
+        const auto res_doc6 = nlohmann::json::parse(res6.result_json);
+        ASSERT_EQ(res_doc6.at("step_results").size(), 3u);
+        for (std::size_t idx = 0; idx < 3u; ++idx) {
+            const auto &sr = res_doc6.at("step_results").at(idx);
+            EXPECT_FALSE(sr.at("payload").contains("external_axis_binding_version"));
+            EXPECT_FALSE(sr.at("payload").contains("external_axis_states"));
+            EXPECT_FALSE(sr.at("payload").contains("external_axis_tracking"));
+            EXPECT_FALSE(sr.at("payload").contains("external_axis_waypoints_completed"));
+            EXPECT_FALSE(sr.at("evidence").contains("external_axis_binding_version"));
+        }
+    }
+
+    // 2. V2.10 外部轴完整 8 步编译与执行：核对 .dat E6AXIS/E6POS 换算实值、manifest 绑定快照及 1.1.0 SI 结果回传
+    SemanticMapper ext_mapper(make_v210_two_ext_axis_mapper_config());
+    const std::string valid_c_json = make_default_ext_constraint_json("mock-axis-binding-1.0");
+
+    auto goal8 = make_goal("stage3_ext_8step", true);
+    goal8.instructions.push_back(make_ext_joint_inst(
+        "inst_weld_ext_01",
+        R"([{"axis_id":"positioner_01.rotation","position":0.5},)"
+        R"({"axis_id":"linear_track_01.translation","position":1.2}])",
+        valid_c_json));
+    goal8.instructions.push_back(make_ext_linear_inst(
+        "inst_weld_ext_02",
+        R"([{"axis_id":"positioner_01.rotation","position":0.55},)"
+        R"({"axis_id":"linear_track_01.translation","position":1.25}])",
+        valid_c_json));
+    goal8.instructions.push_back(make_recipe_inst("WELD_PROGRAM_01"));
+    goal8.instructions.push_back(make_arc_start_inst());
+    // ROB-015 共 3 个轨迹点，且末点故意调换 external_axes 顺序，验证 .dat 按 E1/E2 槽位落盘且回传保持首点逻辑轴顺序
+    auto fp_inst = make_follow_path_inst(
+        R"([{"position_m":[0.45,0.10,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.55},)"
+        R"({"axis_id":"linear_track_01.translation","position":1.25}]},)"
+        R"({"position_m":[0.50,0.12,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"positioner_01.rotation","position":0.60},)"
+        R"({"axis_id":"linear_track_01.translation","position":1.30}]},)"
+        R"({"position_m":[0.55,0.14,0.35],"quaternion_xyzw":[0.0,0.0,0.0,1.0],)"
+        R"("external_axes":[{"axis_id":"linear_track_01.translation","position":1.35},)"
+        R"({"axis_id":"positioner_01.rotation","position":0.65}]}])",
+        "inst_weld_ext_05",
+        0.02);
+    fp_inst.constraint_json = valid_c_json;
+    goal8.instructions.push_back(fp_inst);
+    goal8.instructions.push_back(make_measure_inst());
+    goal8.instructions.push_back(make_arc_stop_inst());
+    goal8.instructions.push_back(make_ext_linear_inst(
+        "inst_weld_ext_08",
+        R"([{"axis_id":"positioner_01.rotation","position":0.65},)"
+        R"({"axis_id":"linear_track_01.translation","position":1.35}])",
+        valid_c_json));
+
+    KukaArcTechJobIR ir8;
+    ASSERT_EQ(ext_mapper.map(goal8, ir8, err_msg), ErrorCode::OK) << err_msg;
+    ASSERT_EQ(validator.validate_ir(ir8, err_msg), ErrorCode::OK) << err_msg;
+
+    ProgramPackage pkg8;
+    ASSERT_EQ(engine.render(ir8, pkg8, err_msg), ErrorCode::OK) << err_msg;
+    // E1: direction=-1, offset=10.0 deg; E2: direction=1, offset=100.0 mm; E3..E6 未配置保持 0.0
+    EXPECT_NE(
+        pkg8.dat_content.find("DECL E6AXIS XJ1={"),
+        std::string::npos);
+    EXPECT_NE(
+        pkg8.dat_content.find(",E1 -18.648,E2 1300.000,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"),
+        std::string::npos)
+        << pkg8.dat_content;
+    EXPECT_NE(
+        pkg8.dat_content.find("DECL E6POS XP2={X 450.000,Y 100.000,Z 350.000,"),
+        std::string::npos)
+        << pkg8.dat_content;
+    EXPECT_NE(
+        pkg8.dat_content.find(",E1 -21.513,E2 1350.000,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"),
+        std::string::npos)
+        << pkg8.dat_content;
+    EXPECT_NE(
+        pkg8.dat_content.find(",E1 -24.377,E2 1400.000,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"),
+        std::string::npos)
+        << pkg8.dat_content;
+    EXPECT_NE(
+        pkg8.dat_content.find(",E1 -27.242,E2 1450.000,E3 0.0,E4 0.0,E5 0.0,E6 0.0}"),
+        std::string::npos)
+        << pkg8.dat_content;
+
+    ASSERT_EQ(
+        checker.check_and_build_manifest(
+            ir8, to_transport_mode_string(TransportMode::MOCK), pkg8, err_msg),
+        ErrorCode::OK)
+        << err_msg;
+    const auto manifest8 = nlohmann::json::parse(pkg8.manifest_json);
+    EXPECT_EQ(manifest8.at("external_axis_binding_version"), "mock-axis-binding-1.0");
+    ASSERT_EQ(manifest8.at("external_axes").size(), 2u);
+    EXPECT_EQ(manifest8.at("external_axes").at(0).at("axis_id"), "positioner_01.rotation");
+    EXPECT_EQ(manifest8.at("external_axes").at(0).at("krl_axis"), "E1");
+    EXPECT_EQ(manifest8.at("external_axes").at(0).at("type"), "revolute");
+    EXPECT_EQ(manifest8.at("external_axes").at(0).at("unit"), "deg");
+    EXPECT_EQ(manifest8.at("external_axes").at(0).at("direction"), -1);
+    EXPECT_DOUBLE_EQ(manifest8.at("external_axes").at(0).at("offset").get<double>(), 10.0);
+    EXPECT_EQ(manifest8.at("external_axes").at(1).at("axis_id"), "linear_track_01.translation");
+    EXPECT_EQ(manifest8.at("external_axes").at(1).at("krl_axis"), "E2");
+    EXPECT_EQ(manifest8.at("external_axes").at(1).at("type"), "prismatic");
+    EXPECT_EQ(manifest8.at("external_axes").at(1).at("unit"), "mm");
+
+    auto transport8 = std::make_shared<MockKrcTransport>();
+    ProgramExecutor exec8(transport8, 5);
+    std::atomic<bool> stop_flag{false};
+    const ExecutionResult res8 = exec8.execute(ir8, stop_flag, nullptr, &pkg8);
+    ASSERT_EQ(res8.outcome, ExecutionOutcome::SUCCEEDED) << res8.message;
+    ASSERT_EQ(res8.error_code, ErrorCode::OK);
+    const auto res_doc8 = nlohmann::json::parse(res8.result_json);
+    EXPECT_EQ(res_doc8.at("contract_version"), "1.0");
+    EXPECT_EQ(res_doc8.at("mode"), "MOCK");
+    ASSERT_EQ(res_doc8.at("step_results").size(), 8u);
+
+    // 核对 ROB-010 (index=0) 与 ROB-015 (index=4) 的 1.1.0 SI 字段及非运动 WLD 步骤 (index=2,3,5,6) 纯净度
+    const auto &sr0 = res_doc8.at("step_results").at(0);
+    EXPECT_EQ(sr0.at("payload").at("external_axis_binding_version"), "mock-axis-binding-1.0");
+    EXPECT_FALSE(sr0.at("payload").contains("external_axis_waypoints_completed"));
+    ASSERT_EQ(sr0.at("payload").at("external_axis_states").size(), 2u);
+    EXPECT_EQ(
+        sr0.at("payload").at("external_axis_states").at(0).at("axis_id"),
+        "positioner_01.rotation");
+    EXPECT_DOUBLE_EQ(
+        sr0.at("payload").at("external_axis_states").at(0).at("position").get<double>(), 0.5);
+    EXPECT_DOUBLE_EQ(
+        sr0.at("payload").at("external_axis_states").at(0).at("velocity").get<double>(), 0.0);
+    EXPECT_EQ(sr0.at("payload").at("external_axis_states").at(0).at("unit"), "rad");
+    EXPECT_TRUE(sr0.at("payload").at("external_axis_states").at(0).at("valid").get<bool>());
+    EXPECT_FALSE(
+        sr0.at("payload").at("external_axis_states").at(0).at("observed_at").get<std::string>().empty());
+    EXPECT_EQ(
+        sr0.at("payload").at("external_axis_states").at(1).at("axis_id"),
+        "linear_track_01.translation");
+    EXPECT_DOUBLE_EQ(
+        sr0.at("payload").at("external_axis_states").at(1).at("position").get<double>(), 1.2);
+    EXPECT_EQ(sr0.at("payload").at("external_axis_states").at(1).at("unit"), "m");
+    ASSERT_EQ(sr0.at("payload").at("external_axis_tracking").size(), 2u);
+    EXPECT_EQ(sr0.at("payload").at("external_axis_tracking").at(0).at("unit"), "rad");
+    EXPECT_TRUE(sr0.at("payload").at("external_axis_tracking").at(0).at("settled").get<bool>());
+    EXPECT_EQ(sr0.at("payload").at("external_axis_tracking").at(1).at("unit"), "m");
+    EXPECT_TRUE(sr0.at("payload").at("external_axis_tracking").at(1).at("settled").get<bool>());
+    EXPECT_EQ(sr0.at("evidence").at("external_axis_binding_version"), "mock-axis-binding-1.0");
+    EXPECT_EQ(sr0.at("evidence").at("external_axis_validation"), "MOCK_ONLY");
+
+    const auto &sr4 = res_doc8.at("step_results").at(4);
+    EXPECT_EQ(sr4.at("payload").at("completed_waypoints"), 3u);
+    EXPECT_EQ(sr4.at("payload").at("external_axis_waypoints_completed"), 3u);
+    ASSERT_EQ(sr4.at("payload").at("external_axis_states").size(), 2u);
+    EXPECT_EQ(
+        sr4.at("payload").at("external_axis_states").at(0).at("axis_id"),
+        "positioner_01.rotation");
+    EXPECT_DOUBLE_EQ(
+        sr4.at("payload").at("external_axis_states").at(0).at("position").get<double>(), 0.65);
+    EXPECT_EQ(
+        sr4.at("payload").at("external_axis_states").at(1).at("axis_id"),
+        "linear_track_01.translation");
+    EXPECT_DOUBLE_EQ(
+        sr4.at("payload").at("external_axis_states").at(1).at("position").get<double>(), 1.35);
+
+    for (const std::size_t wld_idx : {2u, 3u, 5u, 6u}) {
+        const auto &wld_sr = res_doc8.at("step_results").at(wld_idx);
+        EXPECT_FALSE(wld_sr.at("payload").contains("external_axis_binding_version"));
+        EXPECT_FALSE(wld_sr.at("payload").contains("external_axis_states"));
+        EXPECT_FALSE(wld_sr.at("evidence").contains("external_axis_binding_version"));
+    }
+
+    // 3. TemplateEngine 直构 IR 防呆：非有限外部轴原生值或 ROB-015 外部轴路径点数量不匹配时必须拒绝渲染
+    {
+        KukaArcTechJobIR bad_ir = ir8;
+        std::get<MoveLinearStep>(bad_ir.steps[1].payload).external_axes[0].position_krl =
+            std::numeric_limits<double>::quiet_NaN();
+        ProgramPackage dummy_pkg;
+        EXPECT_EQ(engine.render(bad_ir, dummy_pkg, err_msg), ErrorCode::KA_TEMPLATE_RENDER_FAILED);
+
+        KukaArcTechJobIR mismatch_fp_ir = ir8;
+        std::get<FollowPathStep>(mismatch_fp_ir.steps[4].payload).waypoint_external_axes.pop_back();
+        EXPECT_EQ(
+            engine.render(mismatch_fp_ir, dummy_pkg, err_msg),
+            ErrorCode::KA_TEMPLATE_RENDER_FAILED);
+    }
+}

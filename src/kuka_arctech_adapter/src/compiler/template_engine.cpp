@@ -57,11 +57,12 @@ std::string first_wdat_ref(const KukaArcTechJobIR &job_ir) {
     return "";
 }
 
-// 向 .dat 写入笛卡尔目标点 E6POS（不写 S/T 以适配逆解未指定的空间轨迹，外部轴 E1..E6 置零）与 FDAT
+// 向 .dat 写入笛卡尔目标点 E6POS（不写 S/T 以适配逆解未指定的空间轨迹，已配置外部轴输出原生 deg/mm，未配置槽位置 0.0）与 FDAT
 void append_e6pos_and_fdat(
     std::ostringstream &dat_body,
     const std::string &point_name,
     const KukaPose &pose,
+    const utils::KrlExternalAxesValues &ext_axes,
     int tool_no,
     int base_no) {
     dat_body << "DECL E6POS X" << point_name << "={"
@@ -70,8 +71,13 @@ void append_e6pos_and_fdat(
              << ",Z " << utils::format_fixed(pose.z)
              << ",A " << utils::format_fixed(pose.a)
              << ",B " << utils::format_fixed(pose.b)
-             << ",C " << utils::format_fixed(pose.c)
-             << ",E1 0.0,E2 0.0,E3 0.0,E4 0.0,E5 0.0,E6 0.0}\n";
+             << ",C " << utils::format_fixed(pose.c);
+    for (std::size_t e_idx = 0; e_idx < utils::kKrlExternalAxisCount; ++e_idx) {
+        dat_body << ",E" << (e_idx + 1) << " "
+                 << (ext_axes.e_filled[e_idx] ? utils::format_fixed(ext_axes.e[e_idx])
+                                              : std::string("0.0"));
+    }
+    dat_body << "}\n";
     dat_body << "DECL FDAT F" << point_name << "={TOOL_NO " << tool_no
              << ",BASE_NO " << base_no
              << ",IPO_FRAME #BASE,POINT2[] \" \"}\n";
@@ -185,7 +191,12 @@ bool render_step_krl(
 bool render_step_krl(
     const MoveLinearStep &payload,
     StepRenderContext &ctx,
-    std::string &) {
+    std::string &error_message) {
+    utils::KrlExternalAxesValues ext_axes{};
+    if (!utils::resolve_krl_external_axes(payload.external_axes, ext_axes, error_message)) {
+        error_message = "move_linear " + error_message;
+        return false;
+    }
     ++ctx.pt_idx;
     ++ctx.ldat_idx;
     const std::string p_name = "P" + std::to_string(ctx.pt_idx);
@@ -193,7 +204,8 @@ bool render_step_krl(
     const double vel = std::max(0.001, payload.speed_m_s);
     const double acc_pct = std::clamp((payload.acceleration_m_s2 / 5.0) * 100.0, 1.0, 100.0);
 
-    append_e6pos_and_fdat(ctx.dat_body, p_name, payload.target_pose, ctx.tool_no, ctx.base_no);
+    append_e6pos_and_fdat(
+        ctx.dat_body, p_name, payload.target_pose, ext_axes, ctx.tool_no, ctx.base_no);
     append_ldat(ctx.dat_body, ldat_name, vel, acc_pct);
     append_slin_motion(ctx.src_body, p_name, ldat_name, vel);
     return true;
@@ -203,16 +215,29 @@ bool render_step_krl(
 bool render_step_krl(
     const FollowPathStep &payload,
     StepRenderContext &ctx,
-    std::string &) {
+    std::string &error_message) {
+    if (!payload.waypoint_external_axes.empty() &&
+        payload.waypoint_external_axes.size() != payload.waypoints.size()) {
+        error_message = "follow_path 路径点外部轴目标数量与 waypoints 数量不一致。";
+        return false;
+    }
     ++ctx.ldat_idx;
     const std::string ldat_name = "CPDAT" + std::to_string(ctx.ldat_idx);
     const double vel = std::max(0.001, payload.speed_m_s);
 
     append_ldat(ctx.dat_body, ldat_name, vel, 100.0);
-    for (const auto &wp : payload.waypoints) {
+    for (std::size_t i = 0; i < payload.waypoints.size(); ++i) {
+        utils::KrlExternalAxesValues ext_axes{};
+        if (!payload.waypoint_external_axes.empty() &&
+            !utils::resolve_krl_external_axes(
+                payload.waypoint_external_axes[i], ext_axes, error_message)) {
+            error_message = "follow_path[" + std::to_string(i) + "] " + error_message;
+            return false;
+        }
         ++ctx.pt_idx;
         const std::string p_name = "P" + std::to_string(ctx.pt_idx);
-        append_e6pos_and_fdat(ctx.dat_body, p_name, wp, ctx.tool_no, ctx.base_no);
+        append_e6pos_and_fdat(
+            ctx.dat_body, p_name, payload.waypoints[i], ext_axes, ctx.tool_no, ctx.base_no);
         append_slin_motion(ctx.src_body, p_name, ldat_name, vel);
     }
     return true;

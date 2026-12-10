@@ -179,6 +179,35 @@ int parse_default_krl_axis_slot(std::string_view joint_name) {
 
 }  // namespace
 
+bool resolve_krl_external_axes(
+    const std::vector<ExternalAxisTarget> &external_axes,
+    KrlExternalAxesValues &out_ext,
+    std::string &error_message) {
+    out_ext = KrlExternalAxesValues{};
+    for (const auto &ext_target : external_axes) {
+        const int slot = parse_canonical_krl_axis_slot(ext_target.krl_axis);
+        if (slot < static_cast<int>(kKrlBaseAxisCount) ||
+            slot >= static_cast<int>(kMaxKrlE6AxisSlots)) {
+            error_message = "外部轴目标物理轴名非法：" + ext_target.krl_axis;
+            return false;
+        }
+        if (!std::isfinite(ext_target.position_krl)) {
+            error_message =
+                "外部轴 " + krl_axis_slot_name(slot) + " 的 KUKA 原生目标值无效（NaN 或 Inf）。";
+            return false;
+        }
+        const std::size_t ext_idx = static_cast<std::size_t>(slot) - kKrlBaseAxisCount;
+        if (out_ext.e_filled[ext_idx]) {
+            error_message =
+                "存在重复映射到外部轴 " + krl_axis_slot_name(slot) + " 的目标。";
+            return false;
+        }
+        out_ext.e[ext_idx] = ext_target.position_krl;
+        out_ext.e_filled[ext_idx] = true;
+    }
+    return true;
+}
+
 bool resolve_krl_e6axis_deg(
     const MoveJointStep &step,
     KrlE6AxisDeg &out_axis_deg,
@@ -218,6 +247,10 @@ bool resolve_krl_e6axis_deg(
                             "' 映射到 KUKA E6AXIS（支持在 mapper.json 的 joint_axis_map 中配置 A1~A6 / E1~E6）。";
             return false;
         }
+        if (!std::isfinite(step.target_rad[idx])) {
+            error_message = "move_joint 第 " + std::to_string(idx) + " 个关节目标角包含非法浮点值。";
+            return false;
+        }
         const auto slot_idx = static_cast<std::size_t>(slot);
         if (filled[slot_idx]) {
             error_message = "joint_names 中存在重复映射到 " + krl_axis_slot_name(slot) + " 的关节名。";
@@ -235,22 +268,23 @@ bool resolve_krl_e6axis_deg(
         }
     }
 
-    for (const auto &ext_target : step.external_axes) {
-        const int slot = parse_canonical_krl_axis_slot(ext_target.krl_axis);
-        if (slot < static_cast<int>(kKrlBaseAxisCount) ||
-            slot >= static_cast<int>(kMaxKrlE6AxisSlots)) {
-            error_message = "move_joint 的 external_axes 物理轴名非法：" + ext_target.krl_axis;
-            return false;
+    KrlExternalAxesValues resolved_ext{};
+    if (!resolve_krl_external_axes(step.external_axes, resolved_ext, error_message)) {
+        error_message = "move_joint " + error_message;
+        return false;
+    }
+    for (std::size_t ext_idx = 0; ext_idx < kKrlExternalAxisCount; ++ext_idx) {
+        if (!resolved_ext.e_filled[ext_idx]) {
+            continue;
         }
-        const auto slot_idx = static_cast<std::size_t>(slot);
+        const std::size_t slot_idx = kKrlBaseAxisCount + ext_idx;
         if (filled[slot_idx]) {
-            error_message =
-                "move_joint 中存在重复映射到外部轴 " + krl_axis_slot_name(slot) + " 的目标。";
+            error_message = "move_joint 中存在重复映射到外部轴 " +
+                            krl_axis_slot_name(static_cast<int>(slot_idx)) + " 的目标。";
             return false;
         }
         filled[slot_idx] = true;
-        const std::size_t ext_idx = slot_idx - kKrlBaseAxisCount;
-        out_axis_deg.e[ext_idx] = ext_target.position_krl;
+        out_axis_deg.e[ext_idx] = resolved_ext.e[ext_idx];
         out_axis_deg.e_filled[ext_idx] = true;
     }
 

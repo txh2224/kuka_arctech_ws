@@ -272,8 +272,12 @@ ExecutionResult ProgramExecutor::execute_query_only(
                 session.mode_name + " querying process measurements");
         }
 
-        session.result_doc["step_results"].push_back(
-            utils::make_mock_step_json(step, session.mode_name, "OK", job_ir.dry_run));
+        session.result_doc["step_results"].push_back(utils::make_mock_step_json(
+            step,
+            session.mode_name,
+            "OK",
+            job_ir.dry_run,
+            job_ir.external_axis_binding_version));
     }
 
     return session.finalize_succeeded(session.mode_name + " 只读测量查询完成。");
@@ -504,8 +508,12 @@ ExecutionResult ProgramExecutor::execute_online_program(
             return early_result;
         }
 
-        session.result_doc["step_results"].push_back(
-            utils::make_mock_step_json(step, session.mode_name, "simulated completion", job_ir.dry_run));
+        session.result_doc["step_results"].push_back(utils::make_mock_step_json(
+            step,
+            session.mode_name,
+            "simulated completion",
+            job_ir.dry_run,
+            job_ir.external_axis_binding_version));
     }
 
     transport_->set_runtime_state(

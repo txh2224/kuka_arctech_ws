@@ -241,6 +241,21 @@ ErrorCode StaticChecker::check_and_build_manifest(
         {"wdat_ref", pkg.wdat_ref},
         {"dry_run", job_ir.dry_run},
     };
+    if (!job_ir.active_external_axes.empty() || !job_ir.external_axis_binding_version.empty()) {
+        manifest["external_axis_binding_version"] = job_ir.external_axis_binding_version;
+        nlohmann::json ext_axes_manifest = nlohmann::json::array();
+        for (const auto &spec : job_ir.active_external_axes) {
+            ext_axes_manifest.push_back(nlohmann::json{
+                {"axis_id", spec.axis_id},
+                {"krl_axis", spec.krl_axis},
+                {"type", spec.type == ExternalAxisType::PRISMATIC ? "prismatic" : "revolute"},
+                {"unit", utils::external_axis_krl_unit(spec.type)},
+                {"direction", spec.direction},
+                {"offset", spec.offset},
+            });
+        }
+        manifest["external_axes"] = std::move(ext_axes_manifest);
+    }
     pkg.manifest_json = manifest.dump();
     return ErrorCode::OK;
 }

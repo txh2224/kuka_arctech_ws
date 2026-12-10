@@ -40,12 +40,14 @@ nlohmann::json make_terminal_step_json(
     const std::string &raw_evidence,
     bool dry_run = true);
 
-// 生成 Mock 步骤的成功结果。payload 按指令类型填充模拟数据，evidence 标记模拟来源。
+// 生成 Mock 步骤的成功结果。payload 按指令类型填充模拟数据，evidence 标记模拟来源；
+// 若运动步骤携带 V2.10 外部轴目标，则同步输出 1.1.0 契约要求的逻辑轴状态、跟踪与路径完成字段。
 nlohmann::json make_mock_step_json(
     const JobStep &step,
     const std::string &mode,
     const std::string &message,
-    bool dry_run = true);
+    bool dry_run = true,
+    const std::string &fallback_binding_version = "");
 
 }  // namespace utils
 

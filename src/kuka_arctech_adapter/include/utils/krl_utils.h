@@ -17,6 +17,12 @@ constexpr std::size_t kKrlBaseAxisCount = 6;
 constexpr std::size_t kKrlExternalAxisCount = 6;
 constexpr std::size_t kMaxKrlE6AxisSlots = kKrlBaseAxisCount + kKrlExternalAxisCount;
 
+// KUKA 外部附加轴 E1~E6 原生目标槽位（旋转 deg / 直线 mm），未配置槽位保持 e_filled=false 且默认输出 0.0
+struct KrlExternalAxesValues {
+    std::array<double, kKrlExternalAxisCount> e{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::array<bool, kKrlExternalAxisCount> e_filled{false, false, false, false, false, false};
+};
+
 // KUKA E6AXIS 轴目标：A1~A6 为本体 6 轴（deg），E1~E6 为外部附加轴（KUKA 原生单位：旋转 deg / 直线 mm）
 struct KrlE6AxisDeg {
     std::array<double, kKrlBaseAxisCount> a{0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -66,7 +72,13 @@ std::string krl_axis_slot_name(int slot);
 // 解析关节名对应的默认 KUKA A1~A6 轴槽位（0~5），支持 A1..A6 / J1..J6 / joint_1..joint_6 / joint1..joint6；非法返回 -1。
 int parse_krl_joint_axis_index(std::string_view joint_name);
 
-// 将 MoveJointStep 中的关节角（rad）按 mapper.json 绑定（或直构 IR 时的默认轴名规则）解析为 KUKA E6AXIS（deg）。
+// 将外部轴目标列表按物理轴名（E1~E6）装填到 6 个外部轴槽位，拦截非法轴名、重复轴与非有限值。
+bool resolve_krl_external_axes(
+    const std::vector<ExternalAxisTarget> &external_axes,
+    KrlExternalAxesValues &out_ext,
+    std::string &error_message);
+
+// 将 MoveJointStep 中的关节角（rad）按 mapper.json 绑定（或直构 IR 时的默认轴名规则）解析为 KUKA E6AXIS（deg/mm）。
 bool resolve_krl_e6axis_deg(
     const MoveJointStep &step,
     KrlE6AxisDeg &out_axis_deg,

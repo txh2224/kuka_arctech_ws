@@ -5,10 +5,12 @@
 
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "common/status_constants.h"
+#include "utils/krl_utils.h"
 #include "utils/pose_conversion.h"
 #include "utils/time_utils.h"
 #include "utils/wire_status.h"
@@ -69,9 +71,78 @@ nlohmann::json make_step_result_json(
     };
 }
 
+// 向运动步骤 payload 与 evidence 追加 V2.10 1.1.0 外部逻辑轴状态与停稳跟踪证据（均采用 SI 单位，不暴露物理 E 编号）
+void append_mock_external_axis_outputs(
+    const std::vector<ExternalAxisTarget> &external_axes,
+    const std::string &binding_version,
+    const std::string &observed_at,
+    nlohmann::json &out_payload,
+    nlohmann::json &out_evidence) {
+    nlohmann::json states = nlohmann::json::array();
+    nlohmann::json tracking = nlohmann::json::array();
+    for (const auto &ext : external_axes) {
+        const char *si_unit = external_axis_si_unit(ext.type);
+        states.push_back(nlohmann::json{
+            {"axis_id", ext.axis_id},
+            {"position", ext.position_si},
+            {"velocity", 0.0},
+            {"unit", si_unit},
+            {"valid", true},
+            {"observed_at", observed_at},
+        });
+        tracking.push_back(nlohmann::json{
+            {"axis_id", ext.axis_id},
+            {"max_abs_error", 0.0},
+            {"unit", si_unit},
+            {"settled", true},
+        });
+    }
+    out_payload["external_axis_binding_version"] = binding_version;
+    out_payload["external_axis_states"] = std::move(states);
+    out_payload["external_axis_tracking"] = std::move(tracking);
+    if (out_evidence.value("simulated", false)) {
+        out_evidence["external_axis_validation"] = "MOCK_ONLY";
+    }
+    out_evidence["external_axis_binding_version"] = binding_version;
+}
+
+// 按首路径点的逻辑轴顺序提取末路径点的最终外部轴目标（兼容路径点间轴顺序重排）
+std::vector<ExternalAxisTarget> collect_final_waypoint_external_axes(
+    const std::vector<std::vector<ExternalAxisTarget>> &waypoint_external_axes) {
+    if (waypoint_external_axes.empty() || waypoint_external_axes.back().empty()) {
+        return {};
+    }
+    const auto &first_axes = waypoint_external_axes.front();
+    const auto &final_axes = waypoint_external_axes.back();
+    if (first_axes.size() != final_axes.size()) {
+        return final_axes;
+    }
+    std::vector<ExternalAxisTarget> ordered;
+    ordered.reserve(final_axes.size());
+    for (std::size_t idx = 0; idx < first_axes.size(); ++idx) {
+        if (final_axes[idx].axis_id == first_axes[idx].axis_id) {
+            ordered.push_back(final_axes[idx]);
+            continue;
+        }
+        bool matched = false;
+        for (const auto &candidate : final_axes) {
+            if (candidate.axis_id == first_axes[idx].axis_id) {
+                ordered.push_back(candidate);
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return final_axes;
+        }
+    }
+    return ordered;
+}
+
 void fill_mock_step_output(
     const MoveJointStep &step,
     uint32_t settle_duration_ms,
+    const std::string &binding_version,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -85,11 +156,16 @@ void fill_mock_step_output(
     out_evidence["completion_condition"] = "target_reached";
     out_evidence["settle_duration_ms"] = settle_duration_ms;
     out_evidence["settle_velocity_rad_s"] = 0.0;
+    if (!step.external_axes.empty()) {
+        append_mock_external_axis_outputs(
+            step.external_axes, binding_version, observed_at, out_payload, out_evidence);
+    }
 }
 
 void fill_mock_step_output(
     const MoveLinearStep &step,
     uint32_t settle_duration_ms,
+    const std::string &binding_version,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -103,11 +179,16 @@ void fill_mock_step_output(
     };
     out_evidence["completion_condition"] = "target_reached";
     out_evidence["settle_duration_ms"] = settle_duration_ms;
+    if (!step.external_axes.empty()) {
+        append_mock_external_axis_outputs(
+            step.external_axes, binding_version, observed_at, out_payload, out_evidence);
+    }
 }
 
 void fill_mock_step_output(
     const FollowPathStep &step,
     uint32_t,
+    const std::string &binding_version,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -119,11 +200,20 @@ void fill_mock_step_output(
         {"observed_at", observed_at},
     };
     out_evidence["completion_condition"] = "path_completed";
+    const std::vector<ExternalAxisTarget> final_ext =
+        collect_final_waypoint_external_axes(step.waypoint_external_axes);
+    if (!final_ext.empty()) {
+        append_mock_external_axis_outputs(
+            final_ext, binding_version, observed_at, out_payload, out_evidence);
+        out_payload["external_axis_waypoints_completed"] =
+            static_cast<uint32_t>(step.waypoint_external_axes.size());
+    }
 }
 
 void fill_mock_step_output(
     const RecipeSelectStep &step,
     uint32_t,
+    const std::string &,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -137,6 +227,7 @@ void fill_mock_step_output(
 void fill_mock_step_output(
     const ArcStartStep &,
     uint32_t,
+    const std::string &,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -150,6 +241,7 @@ void fill_mock_step_output(
 void fill_mock_step_output(
     const ArcStopStep &,
     uint32_t,
+    const std::string &,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -163,6 +255,7 @@ void fill_mock_step_output(
 void fill_mock_step_output(
     const MeasureProcessStep &step,
     uint32_t,
+    const std::string &,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
@@ -200,13 +293,15 @@ void fill_mock_step_output(
 
 struct MockStepOutputVisitor {
     uint32_t settle_duration_ms;
+    const std::string &binding_version;
     const std::string &observed_at;
     nlohmann::json &out_payload;
     nlohmann::json &out_evidence;
 
     template <typename StepT>
     void operator()(const StepT &step) const {
-        fill_mock_step_output(step, settle_duration_ms, observed_at, out_payload, out_evidence);
+        fill_mock_step_output(
+            step, settle_duration_ms, binding_version, observed_at, out_payload, out_evidence);
     }
 };
 
@@ -215,13 +310,22 @@ void build_mock_step_output(
     const JobStep &job_step,
     const std::string &mode,
     bool dry_run,
+    const std::string &fallback_binding_version,
     const std::string &observed_at,
     nlohmann::json &out_payload,
     nlohmann::json &out_evidence) {
     out_evidence = make_evidence_json(mode, dry_run);
     out_evidence["observed_at"] = observed_at;
+    const std::string &binding_version = !job_step.external_axis_binding_version.empty()
+                                             ? job_step.external_axis_binding_version
+                                             : fallback_binding_version;
     std::visit(
-        MockStepOutputVisitor{job_step.settle_duration_ms, observed_at, out_payload, out_evidence},
+        MockStepOutputVisitor{
+            job_step.settle_duration_ms,
+            binding_version,
+            observed_at,
+            out_payload,
+            out_evidence},
         job_step.payload);
 }
 
@@ -298,11 +402,13 @@ nlohmann::json make_mock_step_json(
     const JobStep &step,
     const std::string &mode,
     const std::string &message,
-    bool dry_run) {
+    bool dry_run,
+    const std::string &fallback_binding_version) {
     const std::string observed_at = utc_now_iso8601();
     nlohmann::json payload;
     nlohmann::json evidence;
-    build_mock_step_output(step, mode, dry_run, observed_at, payload, evidence);
+    build_mock_step_output(
+        step, mode, dry_run, fallback_binding_version, observed_at, payload, evidence);
     return make_step_result_json(
         step.index,
         step.instance_id,
